@@ -2957,6 +2957,8 @@ def get_current_backend() -> str:
 
     device_str = V.graph.get_current_device_or_throw().type
     if device_str == "cpu":
+        if config.cpu_backend == "triton_shared":
+            return "triton"
         return config.cpu_backend
     elif device_str == "mps":
         return "mps"

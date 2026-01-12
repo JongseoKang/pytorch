@@ -1617,6 +1617,180 @@ class TritonCSE(CSE[TritonCSEVariable, Union[str, tuple[str, str]]]):
             return cache_key
 
 
+class TritonSharedOverrides(TritonOverrides):
+    _LOG_E_10 = 2.3025850929940456840179914546844
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def exp(x):
+        return f"tl.exp({x})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def exp2(x):
+        return f"tl.exp2({x})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def expm1(x):
+        return f"(tl.exp({x}) - 1.0)"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def sqrt(x):
+        return f"tl.sqrt({x})"
+
+    # todo: lgamma
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def erf(x):
+        return f"tl.erf({x})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def cosh(x):
+        return f"((tl.exp({x}) + tl.exp(-({x}))) * 0.5)"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def sinh(x):
+        return f"((tl.exp({x}) - tl.exp(-({x}))) * 0.5)"
+
+    #todo: acos
+    #todo: acosh
+    #todo: asin
+    #todo: asinh
+    #todo: atan2
+    #todo: atan
+    #todo: atanh
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def copysign(x, y):
+        return f"tl.where(({y}) < 0, -tl.abs({x}), tl.abs({x}))"
+
+    #todo: erfc
+    #todo: arfinv
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def hypot(x, y):
+        return f"tl.sqrt(({x})*({x}) + ({y})*({y}))"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def log10(x):
+        return f"(tl.log({x}) / {TritonSharedOverrides._LOG_E_10})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def log2(x):
+        return f"tl.log2({x})"
+
+    #todo: nextafter
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def rsqrt(x):
+        return f"tl.rsqrt({x})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def log1p(x):
+        return f"tl.log(({x}) + 1.0)"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def tan(x):
+        return f"(tl.sin({x}) / tl.cos({x}))"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def tanh(x):
+        return f"((1.0 - tl.exp(-2.0*({x}))) / (1.0 + tl.exp(-2.0*({x}))))"
+
+    @staticmethod
+    def signbit(x, dtype=None):
+        return f"({x} < 0)"
+    
+    @staticmethod
+    @maybe_upcast_float32()
+    def fmod(a, b):
+        # fmod(a, b) ~= a - floor(a/b) * b
+        return f"({a}) - tl.floor(({a}) / ({b})) * ({b})"
+
+    #todo: pow
+    #todo: isinf
+    #todo: isnan
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def round(x):
+        return f"tl.where(({x}) >= 0, tl.floor(({x}) + 0.5), tl.ceil(({x}) - 0.5))"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def floor(x):
+        return f"tl.floor({x})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def trunc(x):
+        # trunc(x) = floor(x) for x >= 0 else ceil(x)
+        return f"tl.where(({x}) >= 0, tl.floor({x}), tl.ceil({x}))"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def ceil(x):
+        return f"tl.ceil({x})"
+
+
+class TritonSharedKernelOverrides(TritonKernelOverrides):
+    exp = TritonSharedOverrides.__dict__['exp']
+    exp2 = TritonSharedOverrides.__dict__['exp2']
+    expm1 = TritonSharedOverrides.__dict__['expm1']
+    sqrt = TritonSharedOverrides.__dict__['sqrt']
+    erf = TritonSharedOverrides.__dict__['erf']
+    cosh = TritonSharedOverrides.__dict__['cosh']
+    sinh = TritonSharedOverrides.__dict__['sinh']
+    #todo: acos
+    #todo: acosh
+    #todo: asin
+    #todo: asinh
+    #todo: atan2
+    #todo: atan
+    #todo: atanh
+    copysign = TritonSharedOverrides.__dict__['copysign']
+    #todo: erfc
+    #todo: arfinv
+    hypot = TritonSharedOverrides.__dict__['hypot']
+    log10 = TritonSharedOverrides.__dict__['log10']
+    log2 = TritonSharedOverrides.__dict__['log2']
+    #todo: nextafter
+    rsqrt = TritonSharedOverrides.__dict__['rsqrt']
+    log1p = TritonSharedOverrides.__dict__['log1p']
+    tan = TritonSharedOverrides.__dict__['tan']
+    tanh = TritonSharedOverrides.__dict__['tanh']
+    signbit = TritonSharedOverrides.__dict__['signbit']
+    fmod = TritonSharedOverrides.__dict__['fmod']
+    #todo: pow
+    #todo: isinf
+    #todo: isnan
+    round = TritonSharedOverrides.__dict__['round']
+    floor = TritonSharedOverrides.__dict__['floor']
+    trunc = TritonSharedOverrides.__dict__['trunc']
+    ceil = TritonSharedOverrides.__dict__['ceil']
+
+
+def _use_triton_shared_cpu_overrides() -> bool:
+    try:
+        dev = V.graph.get_current_device_or_throw()
+    except Exception:
+        return False
+    return dev.type == "cpu" and config.cpu_backend == "triton_shared"
+
+
 class TritonKernel(SIMDKernel[TritonCSEVariable]):
     overrides = TritonKernelOverrides  # type: ignore[assignment]
     helper_functions: HelperFunctions
@@ -1633,6 +1807,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     ) -> None:
         self.optimize_mask: bool = optimize_mask
         self.fixed_config = fixed_config
+        if _use_triton_shared_cpu_overrides():
+            self.overrides = TritonSharedKernelOverrides
         super().__init__(tiling, **kwargs)
         self.cse = TritonCSE(self.newvar_prefix, self.suffix)
         self.post_loop_combine: IndentedBuffer = IndentedBuffer()

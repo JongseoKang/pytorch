@@ -21,7 +21,12 @@ _LOG_2_E: tl.constexpr = tl.constexpr(pymath.log2(pymath.e))
 
 def set_driver_to_cpu():
     driver = triton.runtime.driver
-    if backend := triton.backends.backends.get("cpu", None):
+    try:
+        import torch._inductor.config as _config
+        cpu_backend = _config.cpu_backend
+    except Exception:
+        cpu_backend = None
+    if backend := triton.backends.backends.get(cpu_backend, None):
         if isinstance(driver.active, backend.driver):
             # Don't re-initialize backend if it is already active
             return

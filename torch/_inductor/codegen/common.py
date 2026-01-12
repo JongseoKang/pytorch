@@ -481,6 +481,7 @@ def init_backend_registration() -> None:
             "cpp": CppScheduling,
             "halide": HalideScheduling,
             "triton": TritonScheduling,
+            "triton_shared": TritonScheduling,
         }
         register_backend_for_device(
             "cpu",

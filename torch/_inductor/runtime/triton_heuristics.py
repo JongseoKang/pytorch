@@ -1551,6 +1551,8 @@ class TritonCompileResult(CompileResult[CompiledKernel]):
         compile_meta = self.compile_meta
         binary = self.kernel
         fn = binary.src.fn
+        if compile_meta.get("device_type") == "cpu":
+            triton_helpers.set_driver_to_cpu()
         binary._init_handles()
         (call_args, def_args, none_args) = self._get_arg_lists(
             fn.arg_names, fn.constexprs
