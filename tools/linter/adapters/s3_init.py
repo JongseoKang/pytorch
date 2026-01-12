@@ -55,7 +55,6 @@ def report_download_progress(
     Pretty printer for file download progress.
     """
     if file_size != -1:
-        # pyrefly: ignore [no-matching-overload]
         percent = min(1, (chunk_number * chunk_size) / file_size)
         bar = "#" * int(64 * percent)
         sys.stdout.write(f"\r0% |{bar:<64}| {int(percent * 100)}%")
@@ -95,8 +94,8 @@ Deleting %s just to be safe.
 
     try:
         binary_path.unlink()
-    except OSError:
-        logging.critical("Failed to delete binary", exc_info=True)
+    except OSError as e:
+        logging.critical("Failed to delete binary: %s", e)
         logging.critical(
             "Delete this binary as soon as possible and do not execute it!"
         )
@@ -195,8 +194,8 @@ if __name__ == "__main__":
         level=logging.INFO,
         stream=sys.stderr,
     )
-    with open(args.config_json) as f:
-        config = json.load(f)
+
+    config = json.load(open(args.config_json))
     config = config[args.linter]
 
     # Allow processor specific binaries for platform (namely Intel and M1 binaries for MacOS)

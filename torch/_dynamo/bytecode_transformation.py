@@ -1,3 +1,5 @@
+# mypy: allow-untyped-defs
+
 """
 This module provides utilities for analyzing, transforming and manipulating Python bytecode.
 It includes functionality for:
@@ -21,10 +23,10 @@ import itertools
 import sys
 import types
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, cast, Optional, TYPE_CHECKING, Union
+from collections.abc import Iterator, Sequence
+from typing import Any, Callable, cast, Optional, Union
 
-from . import config
+from ..utils._backport_slots import dataclass_slots
 from .bytecode_analysis import (
     get_indexof,
     propagate_line_nums,
@@ -34,11 +36,8 @@ from .bytecode_analysis import (
 from .utils import is_safe_constant
 
 
-if TYPE_CHECKING:
-    from .output_graph import DynamoTracerOutput
-
-
-@dataclasses.dataclass(slots=True)
+@dataclass_slots
+@dataclasses.dataclass
 class InstructionExnTabEntry:
     start: "Instruction"
     end: "Instruction"
@@ -54,9 +53,7 @@ class InstructionExnTabEntry:
             f"depth={self.depth}, lasti={self.lasti})"
         )
 
-    def __eq__(self, o: object) -> bool:
-        if not isinstance(o, InstructionExnTabEntry):
-            return False
+    def __eq__(self, o) -> bool:
         return (
             self.start is o.start
             and self.end is o.end
@@ -66,7 +63,8 @@ class InstructionExnTabEntry:
         )
 
 
-@dataclasses.dataclass(slots=True)
+@dataclass_slots
+@dataclasses.dataclass
 class Instruction:
     """A mutable version of dis.Instruction"""
 
@@ -86,7 +84,7 @@ class Instruction:
     def __hash__(self) -> int:
         return id(self)
 
-    def __eq__(self, other: object) -> bool:
+    def __eq__(self, other) -> bool:
         return id(self) == id(other)
 
     def short_inst_repr(self) -> str:
@@ -147,26 +145,22 @@ class _NotProvided:
 
 if sys.version_info >= (3, 12):
 
-    def inst_has_op_bits(name: str) -> bool:
+    def inst_has_op_bits(name):
         return name in ("LOAD_ATTR", "LOAD_GLOBAL", "LOAD_SUPER_ATTR")
 
 elif sys.version_info >= (3, 11):
 
-    def inst_has_op_bits(name: str) -> bool:
+    def inst_has_op_bits(name):
         return name == "LOAD_GLOBAL"
 
 else:
 
-    def inst_has_op_bits(name: str):
+    def inst_has_op_bits(name):
         return False
 
 
 def create_instruction(
-    name: str,
-    *,
-    arg: Optional[int] = None,
-    argval: Optional[Any] = _NotProvided,
-    target: Optional[Instruction] = None,
+    name, *, arg=None, argval=_NotProvided, target=None
 ) -> Instruction:
     """
     At most one of `arg`, `argval`, and `target` can be not None/_NotProvided.
@@ -204,16 +198,12 @@ def create_instruction(
 
 
 # Python 3.11 remaps
-def create_jump_absolute(target: Instruction) -> Instruction:
+def create_jump_absolute(target) -> Instruction:
     inst = "JUMP_FORWARD" if sys.version_info >= (3, 11) else "JUMP_ABSOLUTE"
     return create_instruction(inst, target=target)
 
 
-def is_jump_absolute(target: Instruction) -> bool:
-    return target.opname in ("JUMP_FORWARD", "JUMP_ABSOLUTE")
-
-
-def create_load_const(val: Any, checked: bool = True) -> Instruction:
+def create_load_const(val, checked=True) -> Instruction:
     """
     In general we should only create `LOAD_CONST` for immutable objects, but
     sometimes it's convenient _and safe_ for Dynamo create `LOAD_CONST` for
@@ -230,7 +220,7 @@ def create_dup_top() -> Instruction:
     return create_instruction("DUP_TOP")
 
 
-def create_rot_n(n: int) -> list[Instruction]:
+def create_rot_n(n) -> list[Instruction]:
     """
     Returns a "simple" sequence of instructions that rotates TOS to the n-th
     position in the stack. For Python < 3.11, returns a single ROT_*
@@ -247,6 +237,10 @@ def create_rot_n(n: int) -> list[Instruction]:
         # rotate can be expressed as a sequence of swap operations
         # e.g. rotate 3 is equivalent to swap 3, swap 2
         return [create_instruction("SWAP", arg=i) for i in range(n, 1, -1)]
+
+    # ensure desired rotate function exists
+    if sys.version_info < (3, 10) and n >= 5:
+        raise AttributeError(f"rotate {n} not supported for Python < 3.10")
 
     if n <= 4:
         return [create_instruction("ROT_" + ["TWO", "THREE", "FOUR"][n - 2])]
@@ -271,18 +265,17 @@ def add_push_null(
     In this case, instructions WILL be modified.
     """
     if isinstance(inst_or_insts, Instruction):
-        insts: list[Instruction] = [inst_or_insts]
+        insts = [inst_or_insts]
     else:
-        assert isinstance(inst_or_insts, list)
         insts = inst_or_insts
 
-    def inst_has_bit_set(idx: int) -> bool:
+    def inst_has_bit_set(idx):
         assert insts[idx].arg is not None
-        return insts[idx].arg & 1 == 1  # type: ignore[operator]
+        return insts[idx].arg & 1 == 1
 
-    def set_inst_bit(idx: int) -> None:
+    def set_inst_bit(idx):
         assert insts[idx].arg is not None
-        insts[idx].arg |= 1  # type: ignore[operator]
+        insts[idx].arg |= 1
 
     if sys.version_info >= (3, 13):
         # In 3.13, NULL follows the callable
@@ -319,9 +312,8 @@ def add_push_null_call_function_ex(
     is not set, due to an expected CALL_FUNCTION_EX instruction.
     """
     if isinstance(inst_or_insts, Instruction):
-        insts: list[Instruction] = [inst_or_insts]
+        insts = [inst_or_insts]
     else:
-        assert isinstance(inst_or_insts, list)
         insts = inst_or_insts
 
     if sys.version_info < (3, 11):
@@ -342,7 +334,7 @@ def add_push_null_call_function_ex(
     return insts
 
 
-def create_call_function(nargs: int, push_null: bool) -> list[Instruction]:
+def create_call_function(nargs, push_null) -> list[Instruction]:
     """
     Creates a sequence of instructions that makes a function call.
 
@@ -397,41 +389,7 @@ def create_call_function(nargs: int, push_null: bool) -> list[Instruction]:
     return [create_instruction("CALL_FUNCTION", arg=nargs)]
 
 
-def create_call_function_ex(
-    has_kwargs: bool, push_null: bool, ignore_314_kwargs_push: bool = False
-) -> list[Instruction]:
-    """
-    Assumes that in 3.14+, if has_kwargs=False, there is NOT a NULL
-    on the TOS for the kwargs. This utility function will add a PUSH_NULL.
-
-    If the caller has already pushed a NULL for the kwargs, then set ignore_314_kwargs_push=True
-    so we don't push another NULL for the kwargs.
-    """
-    if sys.version_info >= (3, 11):
-        output = []
-        if (
-            sys.version_info >= (3, 14)
-            and not has_kwargs
-            and not ignore_314_kwargs_push
-        ):
-            output.append(create_instruction("PUSH_NULL"))
-            has_kwargs = True
-        if push_null:
-            output.append(create_instruction("PUSH_NULL"))
-            # 3.13 swapped NULL and callable
-            # if flags == 1, 2 values popped - otherwise if flags == 0, 1 value
-            rots = (
-                int(has_kwargs) + 2
-                if sys.version_info >= (3, 13)
-                else int(has_kwargs) + 3
-            )
-            output.extend(create_rot_n(rots))
-        output.append(create_instruction("CALL_FUNCTION_EX", arg=int(has_kwargs)))
-        return output
-    return [create_instruction("CALL_FUNCTION_EX", arg=int(has_kwargs))]
-
-
-def create_call_method(nargs: int) -> list[Instruction]:
+def create_call_method(nargs) -> list[Instruction]:
     if sys.version_info >= (3, 12):
         return [create_instruction("CALL", arg=nargs)]
     if sys.version_info >= (3, 11):
@@ -442,28 +400,24 @@ def create_call_method(nargs: int) -> list[Instruction]:
     return [create_instruction("CALL_METHOD", arg=nargs)]
 
 
-def create_load_method(name: str) -> Instruction:
+def create_load_method(name) -> Instruction:
     if sys.version_info >= (3, 12):
         # in 3.12, create a LOAD_ATTR instruction with the low bit set
         return create_instruction("LOAD_ATTR", arg=1, argval=name)
     return create_instruction("LOAD_METHOD", argval=name)
 
 
-def create_setup_with(target: Instruction) -> Instruction:
+def create_setup_with(target) -> Instruction:
     opname = "BEFORE_WITH" if sys.version_info >= (3, 11) else "SETUP_WITH"
     return create_instruction(opname, target=target)
 
 
-def create_swap(n: int) -> list[Instruction]:
+def create_swap(n) -> list[Instruction]:
     if sys.version_info >= (3, 11):
         return [create_instruction("SWAP", arg=n)]
     # in Python < 3.11, SWAP is a macro that expands to multiple instructions
     if n == 1:
         return []
-    elif n == 2:
-        return [create_instruction("ROT_TWO")]
-    elif n == 3:
-        return [create_instruction("ROT_THREE"), create_instruction("ROT_TWO")]
     """
     e.g. swap "a" and "b" in this stack:
     0 a 1 2 3 b
@@ -486,7 +440,7 @@ def create_swap(n: int) -> list[Instruction]:
         create_instruction("BUILD_LIST", arg=n - 1),
         create_instruction("DUP_TOP"),
         create_instruction("LOAD_CONST", argval=-1),
-        create_binary_subscr(),
+        create_instruction("BINARY_SUBSCR"),
         create_instruction("ROT_THREE"),
         create_instruction("DUP_TOP"),
         create_instruction("ROT_THREE"),
@@ -500,104 +454,43 @@ def create_swap(n: int) -> list[Instruction]:
     ]
 
 
-def create_binary_slice(
-    start: Optional[int], end: Optional[int], store: bool = False
-) -> list[Instruction]:
+def lnotab_writer(
+    lineno: int, byteno: int = 0
+) -> tuple[list[int], Callable[[int, int], None]]:
     """
-    BINARY_SLICE and STORE_SLICE (if `set` is True) for all Python versions
+    Used to create typing.CodeType.co_lnotab
+    See https://github.com/python/cpython/blob/main/Objects/lnotab_notes.txt
+    This is the internal format of the line number table if Python < 3.10
     """
-    if sys.version_info >= (3, 14):
-        subscr_inst = (
-            create_instruction("STORE_SUBSCR") if store else create_binary_subscr()
-        )
-        return [
-            create_load_const(slice(start, end)),
-            subscr_inst,
-        ]
-    elif sys.version_info >= (3, 12):
-        inst_name = "STORE_SLICE" if store else "BINARY_SLICE"
-        return [
-            create_load_const(start),
-            create_load_const(end),
-            create_instruction(inst_name),
-        ]
-    else:
-        inst_name = "STORE_SUBSCR" if store else "BINARY_SUBSCR"
-        return [
-            create_load_const(start),
-            create_load_const(end),
-            create_instruction("BUILD_SLICE", arg=2),
-            create_instruction(inst_name),
-        ]
+    assert sys.version_info < (3, 10)
+    lnotab: list[int] = []
+
+    def update(lineno_new, byteno_new):
+        nonlocal byteno, lineno
+        while byteno_new != byteno or lineno_new != lineno:
+            byte_offset = max(0, min(byteno_new - byteno, 255))
+            line_offset = max(-128, min(lineno_new - lineno, 127))
+            assert byte_offset != 0 or line_offset != 0
+            byteno += byte_offset
+            lineno += line_offset
+            lnotab.extend((byte_offset, line_offset & 0xFF))
+
+    return lnotab, update
 
 
-def create_copy(i: int) -> list[Instruction]:
-    if sys.version_info >= (3, 11):
-        return [create_instruction("COPY", arg=i)]
-    if i == 1:
-        return [create_instruction("DUP_TOP")]
-    # COPY 4
-    # 0 1 2 3
-    # 3 1 2 0
-    # 3 1 2 0 0
-    # 0 1 2 0 3
-    # 0 1 2 3 0
-    return [
-        *create_swap(i),
-        create_dup_top(),
-        *create_swap(i + 1),
-        *create_swap(2),
-    ]
-
-
-# mainly for debugging generated bytecode
-def create_print_on_stack(depth: int) -> list[Instruction]:
-    return [
-        *add_push_null(create_instruction("LOAD_CONST", argval=print)),
-        *create_copy(depth + (2 if sys.version_info >= (3, 11) else 1)),
-        *create_call_function(1, False),
-        create_instruction("POP_TOP"),
-    ]
-
-
-# mainly for debugging generated bytecode
-def create_print_value(value: Any) -> list[Instruction]:
-    return [
-        *add_push_null(create_instruction("LOAD_CONST", argval=print)),
-        create_instruction("LOAD_CONST", argval=value),
-        *create_call_function(1, False),
-        create_instruction("POP_TOP"),
-    ]
-
-
-def create_binary_subscr() -> Instruction:
-    if sys.version_info < (3, 14):
-        return create_instruction("BINARY_SUBSCR")
-    # https://github.com/python/cpython/blob/0e46c0499413bc5f9f8336fe76e2e67cf93f64d8/Include/opcode.h#L36
-    return create_instruction("BINARY_OP", arg=26)
-
-
-def create_build_tuple(n: int) -> Instruction:
-    if sys.version_info >= (3, 14) and n == 0:
-        return create_load_const(())
-    return create_instruction("BUILD_TUPLE", arg=n)
-
-
-def linetable_writer(
-    first_lineno: int,
-) -> tuple[list[int], Callable[[int, int], None], Callable[[int], None]]:
+def linetable_310_writer(first_lineno):
     """
     Used to create typing.CodeType.co_linetable
     See https://github.com/python/cpython/blob/main/Objects/lnotab_notes.txt
     This is the internal format of the line number table for Python 3.10
     """
-    assert sys.version_info[:2] == (3, 10)
+    assert sys.version_info >= (3, 10) and sys.version_info < (3, 11)
     linetable: list[int] = []
     lineno = first_lineno
     lineno_delta = 0
     byteno = 0
 
-    def _update(byteno_delta: int, lineno_delta: int) -> None:
+    def _update(byteno_delta, lineno_delta):
         while byteno_delta != 0 or lineno_delta != 0:
             byte_offset = max(0, min(byteno_delta, 254))
             line_offset = max(-127, min(lineno_delta, 127))
@@ -606,7 +499,7 @@ def linetable_writer(
             lineno_delta -= line_offset
             linetable.extend((byte_offset, line_offset & 0xFF))
 
-    def update(lineno_new: int, byteno_new: int) -> None:
+    def update(lineno_new, byteno_new):
         nonlocal lineno, lineno_delta, byteno
         byteno_delta = byteno_new - byteno
         byteno = byteno_new
@@ -614,7 +507,7 @@ def linetable_writer(
         lineno_delta = lineno_new - lineno
         lineno = lineno_new
 
-    def end(total_bytes: int) -> None:
+    def end(total_bytes):
         _update(total_bytes - byteno, lineno_delta)
 
     return linetable, update, end
@@ -635,9 +528,7 @@ def encode_varint(n: int) -> list[int]:
     return b
 
 
-def linetable_311_writer(
-    first_lineno: int,
-) -> tuple[list[int], Callable[[Optional["dis.Positions"], int], None]]:
+def linetable_311_writer(first_lineno: int):
     """
     Used to create typing.CodeType.co_linetable
     See https://github.com/python/cpython/blob/3.11/Objects/locations.md
@@ -647,11 +538,11 @@ def linetable_311_writer(
     linetable = []
     lineno = first_lineno
 
-    def update(positions: Optional["dis.Positions"], inst_size: int) -> None:
+    def update(positions: "dis.Positions", inst_size):
         nonlocal lineno
         lineno_new = positions.lineno if positions else None
 
-        def _update(delta: int, size: int) -> None:
+        def _update(delta, size):
             assert 0 < size <= 8
             # first byte - use 13 (no column info) is positions is
             # malformed, otherwise use 14 (long form)
@@ -696,7 +587,8 @@ def linetable_311_writer(
     return linetable, update
 
 
-@dataclasses.dataclass(slots=True)
+@dataclass_slots
+@dataclasses.dataclass
 class ExceptionTableEntry:
     start: int
     end: int
@@ -812,7 +704,10 @@ def assemble(instructions: list[Instruction], firstlineno: int) -> tuple[bytes, 
             for _ in range(instruction_size(inst) // 2 - 1):
                 code.extend((0, 0))
     else:
-        lnotab, update_lineno, end = linetable_writer(firstlineno)
+        if sys.version_info < (3, 10):
+            lnotab, update_lineno = lnotab_writer(firstlineno)
+        else:
+            lnotab, update_lineno, end = linetable_310_writer(firstlineno)
 
         for inst in instructions:
             if inst.starts_line is not None:
@@ -820,14 +715,13 @@ def assemble(instructions: list[Instruction], firstlineno: int) -> tuple[bytes, 
             arg = inst.arg or 0
             code.extend((inst.opcode, arg & 0xFF))
 
-        end(len(code))
+        if sys.version_info >= (3, 10):
+            end(len(code))
 
     return bytes(code), bytes(lnotab)
 
 
-def _get_instruction_by_offset(
-    offset_to_inst: dict[int, Instruction], offset: int
-) -> Optional[Instruction]:
+def _get_instruction_by_offset(offset_to_inst: dict[int, Instruction], offset: int):
     """
     Get the instruction located at a given offset, accounting for EXTENDED_ARGs
     """
@@ -837,11 +731,9 @@ def _get_instruction_by_offset(
     return None
 
 
-def virtualize_jumps(instructions: Iterable[Instruction]) -> None:
+def virtualize_jumps(instructions) -> None:
     """Replace jump targets with pointers to make editing easier"""
-    jump_targets = {
-        inst.offset: inst for inst in instructions if inst.offset is not None
-    }
+    jump_targets = {inst.offset: inst for inst in instructions}
 
     for inst in instructions:
         if inst.opcode in dis.hasjabs or inst.opcode in dis.hasjrel:
@@ -864,7 +756,7 @@ def flip_jump_direction(instruction: Instruction) -> None:
     assert instruction.opcode in _REL_JUMPS
 
 
-def _get_instruction_front(instructions: list[Instruction], idx: int) -> Instruction:
+def _get_instruction_front(instructions: list[Instruction], idx: int):
     """
     i.e. get the first EXTENDED_ARG instruction (if any) when targeting
     instructions[idx] with a jump.
@@ -878,7 +770,7 @@ def _get_instruction_front(instructions: list[Instruction], idx: int) -> Instruc
     return target
 
 
-def devirtualize_jumps(instructions: list[Instruction]) -> None:
+def devirtualize_jumps(instructions):
     """Fill in args for virtualized jump target after instructions may have moved"""
     jumps = set(dis.hasjabs).union(set(dis.hasjrel))
 
@@ -886,11 +778,6 @@ def devirtualize_jumps(instructions: list[Instruction]) -> None:
     for inst in instructions:
         if inst.opcode in jumps:
             if inst.opcode not in dis.hasjabs:
-                assert (
-                    inst.target is not None
-                    and inst.target.offset is not None
-                    and inst.offset is not None
-                )
                 if inst.target.offset < inst.offset:
                     if sys.version_info < (3, 11):
                         raise RuntimeError("Got negative jump offset for Python < 3.11")
@@ -909,10 +796,11 @@ def devirtualize_jumps(instructions: list[Instruction]) -> None:
     # compute jump instruction arg
     for inst in instructions:
         if inst.opcode in jumps:
-            assert inst.target is not None
             target = _get_instruction_front(instructions, indexof[inst.target])
             if inst.opcode in dis.hasjabs:
-                if sys.version_info < (3, 11):
+                if sys.version_info < (3, 10):
+                    inst.arg = target.offset
+                elif sys.version_info < (3, 11):
                     # `arg` is expected to be bytecode offset, whereas `offset` is byte offset.
                     # Divide since bytecode is 2 bytes large.
                     inst.arg = int(target.offset / 2)
@@ -920,19 +808,17 @@ def devirtualize_jumps(instructions: list[Instruction]) -> None:
                     raise RuntimeError("Python 3.11+ should not have absolute jumps")
             else:  # relative jump
                 # byte offset between target and next instruction
-                assert target.offset is not None and inst.offset is not None
                 inst.arg = abs(
                     int(target.offset - inst.offset - instruction_size(inst))
                 )
-                # pyrefly: ignore [unsupported-operation]
-                inst.arg //= 2
+                if sys.version_info >= (3, 10):
+                    # see bytecode size comment in the absolute jump case above
+                    inst.arg //= 2
             inst.argval = target.offset
             inst.argrepr = f"to {target.offset}"
 
 
-def virtualize_exception_table(
-    exn_tab_bytes: bytes, instructions: list[Instruction]
-) -> None:
+def virtualize_exception_table(exn_tab_bytes: bytes, instructions: list[Instruction]):
     """Replace exception table entries with pointers to make editing easier"""
     exn_tab = parse_exception_table(exn_tab_bytes)
     offset_to_inst = {cast(int, inst.offset): inst for inst in instructions}
@@ -941,7 +827,7 @@ def virtualize_exception_table(
     exn_tab_iter = iter(exn_tab)
     try:
 
-        def step() -> tuple[ExceptionTableEntry, InstructionExnTabEntry]:
+        def step():
             nonlocal end_offset_idx
             entry = next(exn_tab_iter)
             # find rightmost offset <= entry.end, since entry.end may not be
@@ -955,9 +841,9 @@ def virtualize_exception_table(
             assert end_offset_idx > 0
             end_offset = offsets[end_offset_idx - 1]
             inst_entry = InstructionExnTabEntry(
-                _get_instruction_by_offset(offset_to_inst, entry.start),  # type: ignore[arg-type]
-                _get_instruction_by_offset(offset_to_inst, end_offset),  # type: ignore[arg-type]
-                _get_instruction_by_offset(offset_to_inst, entry.target),  # type: ignore[arg-type]
+                _get_instruction_by_offset(offset_to_inst, entry.start),
+                _get_instruction_by_offset(offset_to_inst, end_offset),
+                _get_instruction_by_offset(offset_to_inst, entry.target),
                 entry.depth,
                 entry.lasti,
             )
@@ -965,7 +851,6 @@ def virtualize_exception_table(
 
         entry, inst_entry = step()
         for inst in instructions:
-            assert inst.offset is not None
             while inst.offset > entry.end:
                 entry, inst_entry = step()
             if inst.offset >= entry.start:
@@ -987,18 +872,15 @@ def compute_exception_table(
             start = _get_instruction_front(
                 instructions, indexof[inst.exn_tab_entry.start]
             ).offset
-            assert start is not None
             # point to the last 2 bytes of the end instruction
             end = (
                 cast(int, inst.exn_tab_entry.end.offset)
                 + instruction_size(inst.exn_tab_entry.end)
                 - 2
             )
-            assert end is not None
             target = _get_instruction_front(
                 instructions, indexof[inst.exn_tab_entry.target]
             ).offset
-            assert target is not None
             key = (start, end)
             val = (target, inst.exn_tab_entry.depth, inst.exn_tab_entry.lasti)
             if key in exn_dict:
@@ -1018,7 +900,7 @@ def compute_exception_table(
     key_stack: list[tuple[int, int]] = []
     exn_tab: list[ExceptionTableEntry] = []
 
-    def pop() -> None:
+    def pop():
         """
         Pop the key_stack and append an exception table entry if possible.
         """
@@ -1052,7 +934,7 @@ def compute_exception_table(
 
 
 def check_inst_exn_tab_entries_nested(
-    tab: list[InstructionExnTabEntry], indexof: dict[Instruction, int]
+    tab: list[InstructionExnTabEntry], indexof
 ) -> None:
     """
     Checks `tab` is a properly sorted list of nested InstructionExnTabEntry's,
@@ -1097,7 +979,7 @@ def propagate_inst_exn_table_entries(instructions: list[Instruction]) -> None:
             instructions[i].exn_tab_entry = copy.copy(entry)
 
 
-def check_inst_exn_tab_entries_valid(instructions: list[Instruction]) -> None:
+def check_inst_exn_tab_entries_valid(instructions: list[Instruction]):
     """
     Checks that exn_tab_entries of instructions are valid.
     An entry's start, end, and target must be in instructions.
@@ -1130,9 +1012,7 @@ def strip_extended_args(instructions: list[Instruction]) -> None:
 # instruction, exception table entries, and positions.
 # Returns the modified sequence of instructions (including the modified
 # old instruction!) that can be manipulated elsewhere.
-def overwrite_instruction(
-    old_inst: Instruction, new_insts: list[Instruction]
-) -> list[Instruction]:
+def overwrite_instruction(old_inst, new_insts):
     # update old_inst.exnt_tab_entry.end if necessary
     if (
         old_inst.exn_tab_entry
@@ -1201,10 +1081,7 @@ def remove_binary_store_slice(instructions: list[Instruction]) -> None:
         new_insts.append(inst)
         if inst.opname in ("BINARY_SLICE", "STORE_SLICE"):
             # new instruction
-            if sys.version_info >= (3, 14) and inst.opname == "BINARY_SLICE":
-                subscr_inst = create_binary_subscr()
-            else:
-                subscr_inst = create_instruction(inst.opname.replace("SLICE", "SUBSCR"))
+            subscr_inst = create_instruction(inst.opname.replace("SLICE", "SUBSCR"))
             if inst.exn_tab_entry and inst.exn_tab_entry.end is inst:
                 inst.exn_tab_entry.end = subscr_inst
             subscr_inst.exn_tab_entry = copy.copy(inst.exn_tab_entry)
@@ -1220,7 +1097,6 @@ def remove_binary_store_slice(instructions: list[Instruction]) -> None:
 
 FUSED_INSTS = {
     "LOAD_FAST_LOAD_FAST": ("LOAD_FAST", "LOAD_FAST"),
-    "LOAD_FAST_BORROW_LOAD_FAST_BORROW": ("LOAD_FAST_BORROW", "LOAD_FAST_BORROW"),
     "STORE_FAST_STORE_FAST": ("STORE_FAST", "STORE_FAST"),
     "STORE_FAST_LOAD_FAST": ("STORE_FAST", "LOAD_FAST"),
 }
@@ -1240,49 +1116,6 @@ def remove_fused_load_store(instructions: list[Instruction]) -> None:
             new_insts.extend(overwrite_instruction(inst, replace_insts))
         else:
             new_insts.append(inst)
-    instructions[:] = new_insts
-
-
-# adds GRAPH_BREAK_IF_LEAF (not a real instruction) before RETURN_* instructions
-# for testing purposes
-def add_graph_break_if_leaf_instructions(instructions: list[Instruction]) -> None:
-    new_insts = []
-    for inst in instructions:
-        if "RETURN" in inst.opname:
-            replace_insts = [
-                create_instruction("NOP", argval="GRAPH_BREAK_IF_LEAF"),
-                create_instruction(inst.opname, argval=inst.argval),
-            ]
-            new_insts.extend(overwrite_instruction(inst, replace_insts))
-        else:
-            new_insts.append(inst)
-    instructions[:] = new_insts
-
-
-def remove_graph_break_if_leaf_instructions(instructions: list[Instruction]) -> None:
-    new_insts = []
-    for inst, next_inst in itertools.pairwise(instructions):
-        if (
-            inst.opname == "NOP"
-            and inst.argval == "GRAPH_BREAK_IF_LEAF"
-            and next_inst.opname.startswith("RETURN")
-        ):
-            # remove this instruction and update all other instructions' jump targets
-            for i in range(len(instructions)):
-                if instructions[i].target is inst:
-                    instructions[i].target = next_inst
-                if instructions[i].exn_tab_entry:
-                    # linter is mistakenly complaining that None has no attribute "..."
-                    # but this codepath only runs if instructions[i] is not None
-                    if instructions[i].exn_tab_entry.start is inst:  # type: ignore[union-attr]
-                        instructions[i].exn_tab_entry.start = next_inst  # type: ignore[union-attr]
-                    if instructions[i].exn_tab_entry.end is inst:  # type: ignore[union-attr]
-                        instructions[i].exn_tab_entry.end = next_inst  # type: ignore[union-attr]
-                    if instructions[i].exn_tab_entry.target is inst:  # type: ignore[union-attr]
-                        instructions[i].exn_tab_entry.target = next_inst  # type: ignore[union-attr]
-        else:
-            new_insts.append(inst)
-    new_insts.append(instructions[-1])
     instructions[:] = new_insts
 
 
@@ -1328,7 +1161,7 @@ def fix_extended_args(instructions: list[Instruction]) -> int:
     """Fill in correct argvals for EXTENDED_ARG ops"""
     output: list[Instruction] = []
 
-    def maybe_pop_n(n: int) -> None:
+    def maybe_pop_n(n):
         for _ in range(n):
             if output and output[-1].opcode == dis.EXTENDED_ARG:
                 output.pop()
@@ -1357,7 +1190,7 @@ def fix_extended_args(instructions: list[Instruction]) -> int:
     return added
 
 
-def instruction_size(inst: Instruction) -> int:
+def instruction_size(inst) -> int:
     import torch
 
     if sys.version_info >= (3, 11):
@@ -1365,22 +1198,21 @@ def instruction_size(inst: Instruction) -> int:
     return 2
 
 
-def check_offsets(instructions: Sequence[Instruction]) -> None:
+def check_offsets(instructions) -> None:
     offset = 0
     for inst in instructions:
         assert inst.offset == offset
         offset += instruction_size(inst)
 
 
-def update_offsets(instructions: Sequence[Instruction]) -> None:
+def update_offsets(instructions) -> None:
     offset = 0
     for inst in instructions:
         inst.offset = offset
-        # pyrefly: ignore [unsupported-operation]
         offset += instruction_size(inst)
 
 
-def debug_bytes(*args: bytes) -> str:
+def debug_bytes(*args) -> str:
     index = range(max(map(len, args)))
     result = [
         " ".join(f"{x:03}" for x in arg)
@@ -1392,9 +1224,9 @@ def debug_bytes(*args: bytes) -> str:
     return "bytes mismatch\n" + "\n".join(result)
 
 
-def debug_checks(code: types.CodeType) -> None:
+def debug_checks(code):
     """Make sure our assembler produces same bytes as we start with"""
-    dode, _ = transform_code_object(code, lambda x, y: None, safe=True)
+    dode = transform_code_object(code, lambda x, y: None, safe=True)
     assert code.co_code == dode.co_code, debug_bytes(code.co_code, dode.co_code)
     assert code.co_lnotab == dode.co_lnotab, debug_bytes(code.co_lnotab, dode.co_lnotab)
 
@@ -1405,7 +1237,7 @@ HAS_FREE = set(dis.hasfree)
 HAS_CONST = set(dis.hasconst)
 
 
-def get_const_index(code_options: dict[str, Any], val: Any) -> int:
+def get_const_index(code_options, val) -> int:
     for i, v in enumerate(code_options["co_consts"]):
         # NOTE: stronger comparison is required, since we have
         # examples where two values compare equal but have
@@ -1417,15 +1249,11 @@ def get_const_index(code_options: dict[str, Any], val: Any) -> int:
     return len(code_options["co_consts"]) - 1
 
 
-def fix_vars(
-    instructions: list[Instruction],
-    code_options: dict[str, Any],
-    varname_from_oparg: Optional[Callable[..., Any]] = None,
-) -> None:
+def fix_vars(instructions: list[Instruction], code_options, varname_from_oparg=None):
     # compute instruction arg from argval if arg is not provided
     names = {name: idx for idx, name in enumerate(code_options["co_names"])}
 
-    def get_name_index(name: str) -> int:
+    def get_name_index(name) -> int:
         try:
             idx = names[name]
         except KeyError:
@@ -1460,7 +1288,7 @@ def fix_vars(
         }
     for i in range(len(instructions)):
 
-        def should_compute_arg() -> bool:
+        def should_compute_arg():
             # argval is prioritized over arg
             return instructions[i].argval is not _NotProvided
 
@@ -1528,7 +1356,7 @@ def fix_vars(
                 instructions[i].arg = idx
 
 
-def clear_instruction_args(instructions: list[Instruction]) -> None:
+def clear_instruction_args(instructions):
     # Clear the instruction arg for instructions that have argvals.
     # Useful for using dis'd bytecode within generated bytecode.
     for inst in instructions:
@@ -1569,7 +1397,10 @@ def get_code_keys() -> list[str]:
     if sys.version_info >= (3, 11):
         keys.append("co_qualname")
     keys.append("co_firstlineno")
-    keys.append("co_linetable")
+    if sys.version_info >= (3, 10):
+        keys.append("co_linetable")
+    else:
+        keys.append("co_lnotab")
     if sys.version_info >= (3, 11):
         # not documented, but introduced in https://github.com/python/cpython/issues/84403
         keys.append("co_exceptiontable")
@@ -1582,30 +1413,21 @@ def get_code_keys() -> list[str]:
     return keys
 
 
-def transform_code_object(
-    code: types.CodeType,
-    transformations: Callable[
-        [list[Instruction], dict[str, Any]], Optional["DynamoTracerOutput"]
-    ],
-    safe: bool = False,
-) -> tuple[types.CodeType, Optional["DynamoTracerOutput"]]:
+def transform_code_object(code, transformations, safe=False) -> types.CodeType:
     keys = get_code_keys()
     code_options = {k: getattr(code, k) for k in keys}
     assert len(code_options["co_varnames"]) == code_options["co_nlocals"]
 
     instructions = cleaned_instructions(code, safe)
-    # propagate line nums again for added instructions
     propagate_line_nums(instructions)
 
-    tracer_output = transformations(instructions, code_options)
-    _, bytecode = clean_and_assemble_instructions(instructions, keys, code_options)
-    return bytecode, tracer_output
+    transformations(instructions, code_options)
+    return clean_and_assemble_instructions(instructions, keys, code_options)[1]
 
 
 def clean_and_assemble_instructions(
     instructions: list[Instruction], keys: list[str], code_options: dict[str, Any]
 ) -> tuple[list[Instruction], types.CodeType]:
-    remove_graph_break_if_leaf_instructions(instructions)
     # also implicitly checks for no duplicate instructions
     check_inst_exn_tab_entries_valid(instructions)
 
@@ -1626,8 +1448,11 @@ def clean_and_assemble_instructions(
 
     remove_extra_line_nums(instructions)
     bytecode, lnotab = assemble(instructions, code_options["co_firstlineno"])
+    if sys.version_info < (3, 10):
+        code_options["co_lnotab"] = lnotab
+    else:
+        code_options["co_linetable"] = lnotab
 
-    code_options["co_linetable"] = lnotab
     code_options["co_code"] = bytecode
     code_options["co_stacksize"] = stacksize_analysis(instructions)
     assert set(keys) - {"co_posonlyargcount"} == set(code_options.keys()) - {
@@ -1641,7 +1466,7 @@ def clean_and_assemble_instructions(
     return instructions, types.CodeType(*[code_options[k] for k in keys])
 
 
-def populate_kw_names_argval(instructions: Sequence[Instruction], consts: Any) -> None:
+def populate_kw_names_argval(instructions, consts):
     for inst in instructions:
         if inst.opname == "KW_NAMES":
             inst.argval = consts[inst.arg]
@@ -1649,7 +1474,7 @@ def populate_kw_names_argval(instructions: Sequence[Instruction], consts: Any) -
 
 # If safe=True, we do not make any bytecode modifications.
 # Mainly used for debugging bytecode_transformation (see debug_checks)
-def cleaned_instructions(code: types.CodeType, safe: bool = False) -> list[Instruction]:
+def cleaned_instructions(code, safe=False) -> list[Instruction]:
     instructions = _cached_cleaned_instructions(code, safe)
     # We have a lot of code that implicitly mutates the instruction array. We
     # could do better here by making the copies explicit when necessary.
@@ -1657,7 +1482,7 @@ def cleaned_instructions(code: types.CodeType, safe: bool = False) -> list[Instr
 
 
 # Copy an instructions array, making sure to remap the individual instruction targets.
-def _clone_instructions(instructions: Sequence[Instruction]) -> list[Instruction]:
+def _clone_instructions(instructions):
     # This is super hot and this is the fastest way to do this (tried copy.copy
     # and dataclasses.replace).
     copied = [
@@ -1679,10 +1504,10 @@ def _clone_instructions(instructions: Sequence[Instruction]) -> list[Instruction
 
     remap = dict(zip(instructions, copied))
     # Handle `None` in the remapper so we don't need an extra `if`.
-    remap[None] = None  # type: ignore[index, assignment]
+    remap[None] = None
 
     for i in copied:
-        i.target = remap[i.target]  # type: ignore[index]
+        i.target = remap[i.target]
         if entry := i.exn_tab_entry:
             i.exn_tab_entry = InstructionExnTabEntry(
                 remap[entry.start],
@@ -1695,12 +1520,8 @@ def _clone_instructions(instructions: Sequence[Instruction]) -> list[Instruction
 
 
 @functools.lru_cache
-def _cached_cleaned_instructions(
-    code: types.CodeType, safe: bool = False
-) -> Sequence[Instruction]:
+def _cached_cleaned_instructions(code, safe=False) -> Sequence[Instruction]:
     instructions = list(map(convert_instruction, dis.get_instructions(code)))
-    # propagate now in case we remove some instructions
-    propagate_line_nums(instructions)
     check_offsets(instructions)
     if sys.version_info >= (3, 11):
         populate_kw_names_argval(instructions, code.co_consts)
@@ -1718,8 +1539,6 @@ def _cached_cleaned_instructions(
                 remove_binary_store_slice(instructions)
             if sys.version_info >= (3, 13):
                 remove_fused_load_store(instructions)
-        if config.debug_force_graph_break_on_leaf_return:
-            add_graph_break_if_leaf_instructions(instructions)
     if sys.version_info >= (3, 11):
         update_offsets(instructions)
         devirtualize_jumps(instructions)
@@ -1729,7 +1548,7 @@ def _cached_cleaned_instructions(
 _unique_id_counter = itertools.count()
 
 
-def unique_id(name: str, with_uuid: bool = False) -> str:
+def unique_id(name, with_uuid=False) -> str:
     ret = f"{name}_{next(_unique_id_counter)}"
     if with_uuid:
         ret += f"_{uuid.uuid4()}".replace("-", "_")
@@ -1741,12 +1560,7 @@ def is_generator(code: types.CodeType) -> bool:
     return (code.co_flags & co_generator) > 0
 
 
-def bytecode_from_template(
-    fn: Callable[..., Any],
-    varname_map: Optional[Mapping[Any, Any]] = None,
-    noreturn: bool = True,
-    noprefix: bool = True,
-) -> list[Instruction]:
+def bytecode_from_template(fn, varname_map=None, noreturn=True, noprefix=True):
     """Generates bytecode from a template function `fn` for use in
     dynamo bytecode generation.
 

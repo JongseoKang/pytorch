@@ -1,6 +1,6 @@
 # mypy: allow-untyped-defs
 import contextlib
-from typing import Any
+from typing import Any, Optional, Union
 from typing_extensions import deprecated
 
 import torch
@@ -103,6 +103,9 @@ def _reparametrize_module(
     strict: bool = False,
     stack_weights: bool = False,
 ):
+    parameters_and_buffers = parameters_and_buffers
+    stack_weights = stack_weights
+
     if tie_weights:
         untied_parameters_and_buffers = _untie_named_tensors_map(
             module, parameters_and_buffers
@@ -165,8 +168,8 @@ def _reparametrize_module(
 def functional_call(
     module: "torch.nn.Module",
     parameters_and_buffers: dict[str, Tensor],
-    args: Any | tuple | None = None,
-    kwargs: dict[str, Any] | None = None,
+    args: Optional[Union[Any, tuple]] = None,
+    kwargs: Optional[dict[str, Any]] = None,
     *,
     tie_weights: bool = True,
     strict: bool = False,
@@ -243,8 +246,8 @@ def functional_call(
 def _functional_call(
     module: "torch.nn.Module",
     parameters_and_buffers: dict[str, Tensor],
-    args: Any | tuple | None = None,
-    kwargs: dict[str, Any] | None = None,
+    args: Optional[Union[Any, tuple]] = None,
+    kwargs: Optional[dict[str, Any]] = None,
     *,
     tie_weights: bool = True,
     strict: bool = False,

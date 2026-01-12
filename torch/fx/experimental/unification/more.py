@@ -1,14 +1,6 @@
 # mypy: allow-untyped-defs
-from .core import (  # type: ignore[attr-defined]
-    _reify as core_reify,
-    _unify as core_unify,
-    reify,
-    unify,
-)
+from .core import reify, unify  # type: ignore[attr-defined]
 from .dispatch import dispatch
-
-
-__all__ = ["unifiable", "reify_object", "unify_object"]
 
 
 def unifiable(cls):
@@ -29,8 +21,8 @@ def unifiable(cls):
     >>> unify(a, b, {})
     {~x: 2}
     """
-    core_unify.add((cls, cls, dict), unify_object)  # type: ignore[attr-defined]
-    core_reify.add((cls, dict), reify_object)  # type: ignore[attr-defined]
+    _unify.add((cls, cls, dict), unify_object)
+    _reify.add((cls, dict), reify_object)
 
     return cls
 
@@ -87,7 +79,6 @@ def _reify_object_slots(o, s):
 @dispatch(slice, dict)
 def _reify(o, s):
     """Reify a Python ``slice`` object"""
-    # pyrefly: ignore [not-iterable]
     return slice(*reify((o.start, o.stop, o.step), s))
 
 
@@ -113,7 +104,7 @@ def unify_object(u, v, s):
     >>> unify_object(f, g, {})
     {~x: 2}
     """
-    if type(u) is not type(v):
+    if type(u) != type(v):
         return False
     if hasattr(u, "__slots__"):
         return unify(

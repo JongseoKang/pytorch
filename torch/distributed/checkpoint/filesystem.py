@@ -11,13 +11,13 @@ import threading
 import uuid
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from io import UnsupportedOperation
 from pathlib import Path
-from typing import Any, cast, Final, IO, Optional, Union
+from typing import Any, Callable, cast, IO, Optional, Union
 
 # introduced as collections.abc.Buffer in Python 3.12
 from typing_extensions import Buffer
@@ -67,8 +67,6 @@ __all__ = [
 ]
 
 _metadata_fn: str = ".metadata"
-
-CURRENT_DCP_VERSION: Final[str] = "1.0.0"
 
 
 @dataclass
@@ -201,8 +199,7 @@ class _OverlappingCpuLoader(_TensorLoader):
                 self.in_flight_data += tensor.numel() * tensor.element_size()
 
     def _finish(self) -> Iterable[tuple[torch.Tensor, object]]:
-        if not self._done:
-            raise AssertionError("_finish called before all items were processed")
+        assert self._done
         if len(self.current_items) > 0:
             self.stream.synchronize()
         return self.current_items
@@ -282,8 +279,7 @@ class _StorageWriterTransforms:
 
 def _item_size(item: WriteItem) -> int:
     size = 1
-    if item.tensor_data is None:
-        raise AssertionError("WriteItem tensor_data must not be None")
+    assert item.tensor_data is not None
     # can't use math.prod as PT needs to support older python
     for s in item.tensor_data.size:
         size *= s
@@ -331,16 +327,11 @@ def _write_item(
     )
 
     if write_item.type == WriteItemType.BYTE_IO:
-        if not isinstance(data, io.BytesIO):
-            raise AssertionError("Data must be io.BytesIO for BYTE_IO write items")
+        assert isinstance(data, io.BytesIO)
         transform_to.write(data.getbuffer())
     else:
-        if not isinstance(data, torch.Tensor):
-            raise AssertionError(
-                "Data must be torch.Tensor for non-BYTE_IO write items"
-            )
-        if data.device != torch.device("cpu"):
-            raise AssertionError("Tensor must be on CPU device")
+        assert isinstance(data, torch.Tensor)
+        assert data.device == torch.device("cpu")
         if serialization_format == SerializationFormat.TORCH_SAVE:
             torch.save(data, transform_to)
 
@@ -435,8 +426,7 @@ def _write_files_from_queue(
                 tensor_dict = {}
                 metadata_dict = {}
                 for tensor, write_item in loader.values():
-                    if not tensor.is_cpu:
-                        raise AssertionError("Tensor must be on CPU")
+                    assert tensor.is_cpu
                     write_results.append(
                         _write_item(
                             transforms,
@@ -628,56 +618,32 @@ class _FileSystemWriter(StorageWriter):
         self.overwrite = overwrite
         self.transforms = _StorageWriterTransforms(_extensions)
         self.serialization_format = serialization_format
-        self.rank: Optional[int] = None
-        self.use_collectives: bool = True
 
     def reset(self, checkpoint_id: Union[str, os.PathLike, None] = None) -> None:
         if checkpoint_id:
             self.path = self.fs.init_path(checkpoint_id)
         self.save_id = _generate_uuid()
 
-    def set_up_storage_writer(
-        self, is_coordinator: bool, *args: Any, **kwargs: Any
-    ) -> None:
-        self.rank = kwargs.get("rank")
-        self.use_collectives = kwargs.get("use_collectives", True)
-
-    def _metadata_exists(self) -> bool:
-        if self.use_collectives:
-            # A global checkpoint metadata file
-            metadata_path = self._get_metadata_path(rank=None)
-        else:
-            # A rank 0 specific metadata file if every rank has written its own metadata
-            # Just looking for lowest rank metadata file is sufficient
-            metadata_path = self._get_metadata_path(rank=0)
-
-        return self.fs.exists(metadata_path)
+    def set_up_storage_writer(self, is_coordinator: bool) -> None:
+        pass
 
     def prepare_local_plan(self, plan: SavePlan) -> SavePlan:
         self.fs.mkdir(self.path)
-        if self._metadata_exists():
+        if self.fs.exists(self.metadata_path):
             if self.overwrite:
                 warnings.warn(
-                    f"Detected an existing checkpoint in {self.path}, overwriting since {self.overwrite=}."
+                    f"Detected an existing checkpoint in {self.metadata_path}, overwriting since {self.overwrite=}."
                     " Past version 2.5 of PyTorch, `overwrite` will default to False. Set this variable to True to"
-                    " maintain this functionality or False to raise when an existing checkpoint is found.",
-                    stacklevel=2,
+                    " maintain this functionality or False to raise when an existing checkpoint is found."
                 )
             else:
                 raise RuntimeError(f"Checkpoint already exists and {self.overwrite=}.")
-
-        if self.rank is not None and not self.use_collectives:
-            plan = dataclasses.replace(
-                plan, storage_data=_StoragePrefix(f"__{self.rank}_")
-            )
 
         return plan
 
     def prepare_global_plan(self, plans: list[SavePlan]) -> list[SavePlan]:
         new_plans = [
             dataclasses.replace(plan, storage_data=_StoragePrefix(f"__{i}_"))
-            if plan.storage_data is None
-            else plan
             for i, plan in enumerate(plans)
         ]
         return new_plans
@@ -761,20 +727,14 @@ class _FileSystemWriter(StorageWriter):
             return fut
 
     def finish(self, metadata: Metadata, results: list[list[WriteResult]]) -> None:
-        metadata = dataclasses.replace(metadata, version=CURRENT_DCP_VERSION)
-
         storage_md = {}
         for wr_list in results:
             storage_md.update({wr.index: wr.storage_data for wr in wr_list})
         metadata.storage_data = storage_md
 
         metadata.storage_meta = self.storage_meta()
-        tmp_filename = (
-            f"__{self.rank}{_metadata_fn}.tmp"
-            if not self.use_collectives and self.rank is not None
-            else f"{_metadata_fn}.tmp"
-        )
-        tmp_path = cast(Path, self.fs.concat_path(self.path, tmp_filename))
+
+        tmp_path = cast(Path, self.fs.concat_path(self.path, f"{_metadata_fn}.tmp"))
         with self.fs.create_stream(tmp_path, "wb") as metadata_file:
             pickle.dump(metadata, metadata_file)
             if self.sync_files:
@@ -784,22 +744,17 @@ class _FileSystemWriter(StorageWriter):
                     os.sync()
 
         # delete in-case other checkpoints were present.
-        if not self.use_collectives and self.rank is not None:
-            metadata_path = self._get_metadata_path(self.rank)
-        else:
-            metadata_path = self._get_metadata_path()
+        if self.fs.exists(self.metadata_path):
+            self.fs.rm_file(self.metadata_path)
 
-        if self.fs.exists(metadata_path):
-            self.fs.rm_file(metadata_path)
-
-        self.fs.rename(tmp_path, metadata_path)
+        self.fs.rename(tmp_path, self.metadata_path)
 
     def storage_meta(self) -> Optional[StorageMeta]:
         return StorageMeta(checkpoint_id=self.checkpoint_id, save_id=self.save_id)
 
-    def _get_metadata_path(self, rank: Optional[int] = None) -> os.PathLike:
-        filename = f"{_metadata_fn}" if rank is None else f"__{rank}{_metadata_fn}"
-        return cast(Path, self.fs.concat_path(self.path, filename))
+    @property
+    def metadata_path(self) -> Union[str, os.PathLike]:
+        return cast(Path, self.fs.concat_path(self.path, _metadata_fn))
 
     @property
     def checkpoint_id(self) -> Union[str, os.PathLike]:
@@ -851,8 +806,6 @@ class FileSystemReader(StorageReader):
         self.storage_data: dict[Any, Any] = {}
         self.load_id = _generate_uuid()
         self.transforms = _StorageReaderTransforms(_extension_registry)
-        self.rank = None
-        self.use_collectives = True
 
     def _slice_file(self, file, sinfo: _StorageInfo) -> IO[bytes]:
         return cast(IO[bytes], _create_file_view(file, sinfo.offset, sinfo.length))
@@ -912,10 +865,9 @@ class FileSystemReader(StorageReader):
                         )
                         target_tensor = planner.resolve_tensor(req).detach()
 
-                        if target_tensor.size() != tensor.size():
-                            raise AssertionError(
-                                f"req {req.storage_index} mismatch sizes {target_tensor.size()} vs {tensor.size()}"
-                            )
+                        assert target_tensor.size() == tensor.size(), (
+                            f"req {req.storage_index} mismatch sizes {target_tensor.size()} vs {tensor.size()}"
+                        )
                         target_tensor.copy_(tensor)
                         planner.commit_tensor(req, target_tensor)
 
@@ -923,14 +875,9 @@ class FileSystemReader(StorageReader):
         fut.set_result(None)
         return fut
 
-    def _get_metadata_path(self, rank: Optional[int] = None) -> os.PathLike:
-        filename = f"{_metadata_fn}" if rank is None else f"__{rank}{_metadata_fn}"
-        return cast(Path, self.fs.concat_path(self.path, filename))
-
     # Implementing the abstract function in StorageReader
-    def read_metadata(self, *args: Any, **kwargs: Any) -> Metadata:
-        rank = kwargs.get("rank")
-        path = self._get_metadata_path(rank)
+    def read_metadata(self) -> Metadata:
+        path = self.fs.concat_path(self.path, ".metadata")
         with self.fs.create_stream(path, "rb") as metadata_file:
             metadata = pickle.load(metadata_file)
 
@@ -940,14 +887,9 @@ class FileSystemReader(StorageReader):
 
         return metadata
 
-    def set_up_storage_reader(
-        self, metadata: Metadata, is_coordinator: bool, *args: Any, **kwargs: Any
-    ) -> None:
+    def set_up_storage_reader(self, metadata: Metadata, is_coordinator: bool) -> None:
         self.storage_data = metadata.storage_data
-        self.rank = kwargs.get("rank")
-        self.use_collectives = kwargs.get("use_collectives", True)
-        if self.storage_data is None:
-            raise AssertionError("storage_data must not be None in metadata")
+        assert self.storage_data is not None
 
     def prepare_local_plan(self, plan: LoadPlan) -> LoadPlan:
         return plan
@@ -977,8 +919,7 @@ class FileSystemWriter(_FileSystemWriter, BlockingAsyncStager):
     * File creation is atomic
 
     The checkpoint consist of one file per write request plus
-    a global `.metadata` file with the serialized metadata if rank coordination is enabled.
-    a rank local `__{rank}.metadata` file with the serialized metadata if rank coordination is NOT enabled.
+    a `.metadata` file with the serialized metadata.
 
     """
 

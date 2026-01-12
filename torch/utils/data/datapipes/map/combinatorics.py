@@ -1,7 +1,7 @@
 # mypy: allow-untyped-defs
 import random
 from collections.abc import Iterator
-from typing import TypeVar
+from typing import Optional, TypeVar
 
 import torch
 from torch.utils.data.datapipes.datapipe import IterDataPipe, MapDataPipe
@@ -53,18 +53,17 @@ class ShufflerIterDataPipe(IterDataPipe[_T_co]):
 
     datapipe: MapDataPipe[_T_co]
     _enabled: bool
-    _seed: int | None
+    _seed: Optional[int]
     _rng: random.Random
 
     def __init__(
         self,
         datapipe: MapDataPipe[_T_co],
         *,
-        indices: list | None = None,
+        indices: Optional[list] = None,
     ) -> None:
         super().__init__()
         self.datapipe = datapipe
-        # pyrefly: ignore [bad-argument-type]
         self.indices = list(range(len(datapipe))) if indices is None else indices
         self._enabled = True
         self._seed = None
@@ -96,7 +95,6 @@ class ShufflerIterDataPipe(IterDataPipe[_T_co]):
         self._shuffled_indices = self._rng.sample(self.indices, len(self.indices))
 
     def __len__(self) -> int:
-        # pyrefly: ignore [bad-argument-type]
         return len(self.datapipe)
 
     def __getstate__(self):

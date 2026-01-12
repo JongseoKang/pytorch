@@ -52,16 +52,15 @@ class AOTIRunnerUtil:
             )
             gm = ep.module()
         else:
-            with torch._export.config.patch(use_new_tracer_experimental=True):
-                gm = torch.export._trace._export_to_torch_ir(
-                    model,
-                    example_inputs,
-                    dynamic_shapes=dynamic_shapes,
-                    disable_constraint_solver=disable_constraint_solver,
-                    # Disabling this flag, because instead we can rely on the mapping
-                    # dynamo_flat_name_to_original_fqn which is coming from Dynamo.
-                    restore_fqn=False,
-                )
+            gm = torch.export._trace._export_to_torch_ir(
+                model,
+                example_inputs,
+                dynamic_shapes=dynamic_shapes,
+                disable_constraint_solver=disable_constraint_solver,
+                # Disabling this flag, because instead we can rely on the mapping
+                # dynamo_flat_name_to_original_fqn which is coming from Dynamo.
+                restore_fqn=False,
+            )
 
         if IS_FBCODE:
             from deeplearning.aot_inductor.extern_node_thrift_serializer import (
@@ -103,8 +102,6 @@ class AOTIRunnerUtil:
                 return torch._C._aoti.AOTIModelContainerRunnerCpu(so_path, 1)
             elif device == "xpu":
                 return torch._C._aoti.AOTIModelContainerRunnerXpu(so_path, 1, device)
-            elif device == "mps":
-                return torch._C._aoti.AOTIModelContainerRunnerMps(so_path, 1)
             else:
                 return torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, device)
 
@@ -149,7 +146,7 @@ class AOTIRunnerUtil:
     @staticmethod
     def compile(
         model: Union[torch.nn.Module, types.FunctionType],
-        example_inputs: tuple[torch.Tensor, ...],
+        example_inputs: list[torch.Tensor],
         inductor_configs: Optional[dict[str, Any]] = None,
         dynamic_shapes: Optional[Union[dict[str, Any], tuple[Any], list[Any]]] = None,
     ):
@@ -157,17 +154,10 @@ class AOTIRunnerUtil:
             # This should really be the default behavior of torch.export.export
             model = WrapperModule(model)
 
-        with (
-            torch.no_grad(),
-            torch._export.config.patch(use_new_tracer_experimental=True),
-        ):
+        with torch.no_grad():
             # strict=False needs extra migration work
             ep = torch.export.export(
-                model,
-                example_inputs,
-                dynamic_shapes=dynamic_shapes,
-                strict=True,
-                prefer_deferred_runtime_asserts_over_guards=True,
+                model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
             )
             package_path = torch._inductor.aoti_compile_and_package(
                 ep, inductor_configs=inductor_configs
@@ -177,7 +167,7 @@ class AOTIRunnerUtil:
     @staticmethod
     def run(
         model: Union[torch.nn.Module, types.FunctionType],
-        example_inputs: tuple[torch.Tensor, ...],
+        example_inputs: list[torch.Tensor],
         inductor_configs: Optional[dict[str, Any]] = None,
         dynamic_shapes: Optional[Union[dict[str, Any], tuple[Any], list[Any]]] = None,
     ):
@@ -193,7 +183,7 @@ class AOTIRunnerUtil:
     @staticmethod
     def run_multiple(
         model: Union[torch.nn.Module, types.FunctionType],
-        list_example_inputs: list[tuple[torch.Tensor, ...]],
+        list_example_inputs: list[list[torch.Tensor]],
         inductor_configs: Optional[dict[str, Any]] = None,
         dynamic_shapes: Optional[Union[dict[str, Any], tuple[Any], list[Any]]] = None,
     ):
@@ -218,7 +208,6 @@ def check_model(
     dynamic_shapes=None,
     atol=None,
     rtol=None,
-    move_model_to_device=True,
 ):
     with (
         torch.no_grad(),
@@ -230,10 +219,10 @@ def check_model(
         ),
     ):
         torch.manual_seed(0)
-        if not isinstance(model, types.FunctionType) and move_model_to_device:
+        if not isinstance(model, types.FunctionType):
             model = model.to(self.device)
 
-        # For non mixed device inputs with default "cpu",set the device manually.
+        # For non mixed device inputs with default "cpu",set the device manully.
         if all(
             t.device.type == "cpu"
             for t in example_inputs

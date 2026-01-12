@@ -1,7 +1,6 @@
 # mypy: allow-untyped-defs
 import ast
 import inspect
-import sys
 import textwrap
 import warnings
 
@@ -75,16 +74,7 @@ class AttributeTypeIsSupportedChecker(ast.NodeVisitor):
         init_ast = ast.parse(textwrap.dedent(source_lines))
 
         # Get items annotated in the class body
-        if sys.version_info >= (3, 14):
-            import annotationlib
-
-            self.class_level_annotations = list(
-                annotationlib.get_annotations(
-                    nn_module, format=annotationlib.Format.FORWARDREF
-                ).keys()
-            )
-        else:
-            self.class_level_annotations = list(nn_module.__annotations__.keys())
+        self.class_level_annotations = list(nn_module.__annotations__.keys())
 
         # Flag for later
         self.visiting_class_level_ann = False
@@ -116,7 +106,7 @@ class AttributeTypeIsSupportedChecker(ast.NodeVisitor):
 
         return True
 
-    def visit_Assign(self, node) -> None:
+    def visit_Assign(self, node):
         """Store assignment state when assigning to a Call Node.
 
         If we're visiting a Call Node (the right-hand side of an
@@ -139,7 +129,7 @@ class AttributeTypeIsSupportedChecker(ast.NodeVisitor):
         self.generic_visit(node)
         self.visiting_class_level_ann = False
 
-    def visit_AnnAssign(self, node) -> None:
+    def visit_AnnAssign(self, node):
         """Visit an AnnAssign node in an ``nn.Module``'s ``__init__`` method.
 
         It checks if it conforms to our attribute annotation rules."""
@@ -190,11 +180,10 @@ class AttributeTypeIsSupportedChecker(ast.NodeVisitor):
             "instance-level annotations on empty non-base "
             "types in `__init__`. Instead, either 1) use a "
             "type annotation in the class body, or 2) wrap "
-            "the type in `torch.jit.Attribute`.",
-            stacklevel=2,
+            "the type in `torch.jit.Attribute`."
         )
 
-    def visit_Call(self, node) -> None:
+    def visit_Call(self, node):
         """Determine if a Call node is 'torch.jit.annotate' in __init__.
 
         Visit a Call node in an ``nn.Module``'s ``__init__``
@@ -256,6 +245,5 @@ class AttributeTypeIsSupportedChecker(ast.NodeVisitor):
             "instance-level annotations on empty non-base "
             "types in `__init__`. Instead, either 1) use a "
             "type annotation in the class body, or 2) wrap "
-            "the type in `torch.jit.Attribute`.",
-            stacklevel=2,
+            "the type in `torch.jit.Attribute`."
         )

@@ -12,7 +12,6 @@
 #endif
 #include <cerrno>
 
-#include <c10/util/Exception.h>
 #include <fmt/core.h>
 
 namespace torch::nativert {
@@ -27,7 +26,7 @@ int unistd_close(int fh) {
 #endif
 }
 
-inline void incr(ssize_t /*unused*/) {}
+inline void incr(ssize_t) {}
 template <typename Offset>
 inline void incr(ssize_t n, Offset& offset) {
   offset += static_cast<Offset>(n);
@@ -77,7 +76,7 @@ int filterCloseReturn(int r) {
   return r;
 }
 
-//  The following wrapX() functions are private functions for wrapping file-io
+//  The following wrapX() funcions are private functions for wrapping file-io
 //  against interrupt and partial op completions.
 
 // Wrap call to f(args) in loop to retry on EINTR
@@ -131,15 +130,14 @@ File::File(int fd, bool ownsFd) noexcept : fd_(fd), ownsFd_(ownsFd) {
 
 File::File(std::string_view name, int flags, mode_t mode)
     : fd_(::open(std::string(name).c_str(), flags, mode)), ownsFd_(false) {
-  TORCH_CHECK(
-      fd_ != 1,
-      "open(\"",
-      name,
-      "\", ",
-      flags,
-      ", 0",
-      mode,
-      ") returned stdout.")
+  if (fd_ == -1) {
+    throw std::runtime_error(fmt::format(
+        "open(\"{}\", {}, 0{}) failed with errno {}.",
+        name,
+        flags,
+        mode,
+        errno));
+  }
   ownsFd_ = true;
 }
 
@@ -168,11 +166,15 @@ File::~File() {
 /* static */ File File::temporary() {
   // make a temp file with tmpfile(), dup the fd, then return it in a File.
   FILE* tmpFile = tmpfile();
-  TORCH_CHECK(tmpFile != nullptr, "tmpfile() failed");
+  if (!tmpFile) {
+    throw std::runtime_error("tmpfile() failed");
+  }
   auto guard = c10::make_scope_exit([&]() { fclose(tmpFile); });
 
   int fd = ::dup(fileno(tmpFile));
-  TORCH_CHECK(fd != -1, "dup() failed");
+  if (fd == -1) {
+    throw std::runtime_error("dup() failed");
+  }
 
   return File(fd, true);
 }
@@ -191,7 +193,9 @@ void File::swap(File& other) noexcept {
 }
 
 void File::close() {
-  TORCH_CHECK(closeNoThrow(), "close() failed");
+  if (!closeNoThrow()) {
+    throw std::runtime_error("close() failed");
+  }
 }
 
 [[nodiscard]] bool File::closeNoThrow() {

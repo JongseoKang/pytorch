@@ -8,10 +8,9 @@ enum class OpKernelKind : uint8_t {
   kPrimKernel,
   kStaticDispatchKernel,
   kInterpreterFallbackKernel,
-  // static dispatch kernels that don't reuse
+  // static dispatch kernels that don't re-use
   // out TensorImpl
   kNativeStaticDispatchKernel,
-  kTritonKernel,
 };
 
 } // namespace torch::nativert

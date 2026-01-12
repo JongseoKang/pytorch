@@ -1,4 +1,3 @@
-#include <c10/util/Exception.h>
 #include <utility>
 
 #include <c10/util/WaitCounter.h>
@@ -24,7 +23,7 @@ struct type_caster<torch::monitor::data_value_t> {
   PYBIND11_TYPE_CASTER(torch::monitor::data_value_t, _("data_value_t"));
 
   // Python -> C++
-  bool load(handle src, bool /*unused*/) {
+  bool load(handle src, bool) {
     PyObject* source = src.ptr();
     if (THPUtils_checkLong(source)) {
       this->value = THPUtils_unpackLong(source);
@@ -59,7 +58,7 @@ struct type_caster<torch::monitor::data_value_t> {
       std::string& str = std::get<std::string>(src);
       return THPUtils_packString(str);
     }
-    TORCH_CHECK(false, "unknown data_value_t type");
+    throw std::runtime_error("unknown data_value_t type");
   }
 };
 } // namespace pybind11::detail

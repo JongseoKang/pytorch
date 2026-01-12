@@ -4,9 +4,6 @@
 # ruff: noqa
 # flake8: noqa
 
-# Test copied from
-# https://raw.githubusercontent.com/python/cpython/refs/tags/v3.13.5/Lib/test/test_complex.py
-
 import sys
 import torch
 import torch._dynamo.test_case
@@ -14,7 +11,6 @@ import unittest
 from torch._dynamo.test_case import CPythonTestCase
 from torch.testing._internal.common_utils import (
     run_tests,
-    slowTest,
     xfailIfTorchDynamo,
 )
 
@@ -280,7 +276,6 @@ class ComplexTest(__TestCase):
             q = z.__truediv__(y)
             self.assertClose(q, x)
 
-    @slowTest
     def test_truediv(self):
         simple_real = [float(i) for i in range(-5, 6)]
         simple_complex = [complex(x, y) for x in simple_real for y in simple_real]
@@ -526,10 +521,7 @@ class ComplexTest(__TestCase):
 
     def test_boolcontext(self):
         for i in range(100):
-            with torch._dynamo.error_on_graph_break(False):
-                r1 = random()
-                r2 = random()
-            self.assertTrue(complex(r1 + 1e-6, r2 + 1e-6))
+            self.assertTrue(complex(random() + 1e-6, random() + 1e-6))
         self.assertTrue(not complex(0.0, 0.0))
         self.assertTrue(1j)
 
@@ -622,13 +614,12 @@ class ComplexTest(__TestCase):
         self.assertRaises(TypeError, complex, WithComplex(1), object())
         self.assertRaises(TypeError, complex, WithComplex(None), object())
 
-        with torch._dynamo.error_on_graph_break(False):
-            class EvilExc(Exception):
-                pass
+        class EvilExc(Exception):
+            pass
 
-            class evilcomplex:
-                def __complex__(self):
-                    raise EvilExc
+        class evilcomplex:
+            def __complex__(self):
+                raise EvilExc
 
         self.assertRaises(EvilExc, complex, evilcomplex())
 
@@ -652,33 +643,31 @@ class ComplexTest(__TestCase):
         self.assertRaises(TypeError, complex, WithIndex(None), 1.5)
         self.assertRaises(TypeError, complex, 1.5, WithIndex(None))
 
-        with torch._dynamo.error_on_graph_break(False):
-            class MyInt:
-                def __int__(self):
-                    return 42
+        class MyInt:
+            def __int__(self):
+                return 42
 
         self.assertRaises(TypeError, complex, MyInt())
         self.assertRaises(TypeError, complex, MyInt(), 1.5)
         self.assertRaises(TypeError, complex, 1.5, MyInt())
 
-        with torch._dynamo.error_on_graph_break(False):
-            class complex0(complex):
-                """Test usage of __complex__() when inheriting from 'complex'"""
-                def __complex__(self):
-                    return 42j
+        class complex0(complex):
+            """Test usage of __complex__() when inheriting from 'complex'"""
+            def __complex__(self):
+                return 42j
 
-            class complex1(complex):
-                """Test usage of __complex__() with a __new__() method"""
-                def __new__(self, value=0j):
-                    return complex.__new__(self, 2*value)
-                def __complex__(self):
-                    return self
+        class complex1(complex):
+            """Test usage of __complex__() with a __new__() method"""
+            def __new__(self, value=0j):
+                return complex.__new__(self, 2*value)
+            def __complex__(self):
+                return self
 
-            class complex2(complex):
-                """Make sure that __complex__() calls fail if anything other than a
-                complex is returned"""
-                def __complex__(self):
-                    return None
+        class complex2(complex):
+            """Make sure that __complex__() calls fail if anything other than a
+            complex is returned"""
+            def __complex__(self):
+                return None
 
         check(complex(complex0(1j)), 0.0, 42.0)
         with self.assertWarns(DeprecationWarning):

@@ -1,7 +1,7 @@
 # mypy: allow-untyped-defs
 import sys
-from collections.abc import Callable, Iterable
-from typing import Any
+from collections.abc import Iterable
+from typing import Any, Callable, Optional
 
 import torch
 from torch.ao.quantization.qconfig import QConfigAny
@@ -17,10 +17,10 @@ __all__: list[str] = []
 
 # TODO(future PR): the 1st argument is typed as `List[Node]`, but a better type
 # would be a recursive `List[Union[Node, Tuple[Union[Node, ...]]]]`
-_MatchResult = tuple[Node, list[Node], Pattern | None, QuantizeHandler]
+_MatchResult = tuple[Node, list[Node], Optional[Pattern], QuantizeHandler]
 
 _MatchResultWithQConfig = tuple[
-    Node, list[Node], Pattern | None, QuantizeHandler, QConfigAny
+    Node, list[Node], Optional[Pattern], QuantizeHandler, QConfigAny
 ]
 
 
@@ -33,8 +33,7 @@ def _is_match(modules, node, pattern, max_uses=sys.maxsize):
     if isinstance(pattern, tuple):
         self_match, *arg_matches = pattern
         if self_match is getattr:
-            if len(pattern) != 2:
-                raise AssertionError("Expecting getattr pattern to have two elements")
+            assert len(pattern) == 2, "Expecting getattr pattern to have two elements"
             arg_matches = []
     else:
         self_match = pattern
@@ -52,7 +51,7 @@ def _is_match(modules, node, pattern, max_uses=sys.maxsize):
     if isinstance(self_match, type) and issubclass(self_match, torch.nn.Module):
         if node.op != "call_module":
             return False
-        if type_before_parametrizations(modules[node.target]) != self_match:
+        if not type_before_parametrizations(modules[node.target]) == self_match:
             return False
     elif callable(self_match):
         if node.op != "call_function" or node.target is not self_match:
@@ -83,9 +82,9 @@ def _find_matches(
     modules: dict[str, torch.nn.Module],
     patterns: dict[Pattern, QuantizeHandler],
     root_node_getter_mapping: dict[Pattern, Callable],
-    standalone_module_names: list[str] | None = None,
-    standalone_module_classes: list[type] | None = None,
-    custom_module_classes: list[Any] | None = None,
+    standalone_module_names: Optional[list[str]] = None,
+    standalone_module_classes: Optional[list[type]] = None,
+    custom_module_classes: Optional[list[Any]] = None,
 ) -> dict[str, _MatchResult]:
     """
     Matches the nodes in the input graph to quantization patterns, and
@@ -169,7 +168,7 @@ def _find_matches(
     for node in reversed(graph.nodes):
         if node.name not in match_map and node.name not in all_matched:
             for pattern, quantize_handler_cls in patterns.items():
-                root_node_getter = root_node_getter_mapping.get(pattern)
+                root_node_getter = root_node_getter_mapping.get(pattern, None)
                 if _is_match(modules, node, pattern) and node.name not in match_map:
                     matched_node_pattern: list[Node] = []
                     record_match(pattern, node, node, matched_node_pattern, match_map)
@@ -191,8 +190,7 @@ def _find_matches(
                     break
 
     # add custom module instances to the match result
-    if modules is None:
-        raise AssertionError("modules must not be None")
+    assert modules is not None
     for node in graph.nodes:
         if (
             node.op == "call_module"
@@ -206,8 +204,7 @@ def _find_matches(
             )
 
     def is_standalone_module(node_target: str, modules: dict[str, torch.nn.Module]):
-        if modules is None:
-            raise AssertionError("modules must not be None")
+        assert modules is not None
         return (
             node_target in standalone_module_names
             or type(modules[node_target])  # type: ignore[operator]

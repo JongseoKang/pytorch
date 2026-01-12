@@ -1,4 +1,3 @@
-#include <c10/util/Exception.h>
 #include <torch/csrc/lazy/core/multi_wait.h>
 
 #include <chrono>
@@ -32,7 +31,7 @@ void MultiWait::Wait(double wait_seconds) {
   if (!cv_.wait_for(lock, std::chrono::duration<double>(wait_seconds), [this] {
         return completed_count_ >= count_;
       })) {
-    TORCH_CHECK(false, "Timeout");
+    throw std::runtime_error("Timeout");
   }
   if (exptr_ != nullptr) {
     std::rethrow_exception(exptr_);

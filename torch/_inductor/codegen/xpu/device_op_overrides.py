@@ -58,10 +58,10 @@ class XPUDeviceOpOverrides(DeviceOpOverrides):
     def cpp_device_ptr(self) -> str:
         return "void *"
 
-    def cpp_scratch(
-        self, idx: int, workspace: TritonScratchWorkspace, prefix: Optional[str] = None
+    def cpp_global_scratch(
+        self, idx: int, workspace: TritonScratchWorkspace
     ) -> Optional[tuple[list[str], str]]:
-        return [f"void *global_scratch_{idx} = 0;"], f"global_scratch_{idx}"
+        return None
 
 
 register_device_op_overrides("xpu", XPUDeviceOpOverrides())

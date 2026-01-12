@@ -5,19 +5,13 @@ import functools
 import itertools
 import os
 import tempfile
-import unittest
-from collections.abc import Callable
-from typing import Optional, Union
-from unittest.mock import MagicMock
+from typing import Callable, Optional, Union
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed._composable import checkpoint, replicate
-from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
-    apply_activation_checkpointing,
-)
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import (
     FSDPModule,
@@ -25,12 +19,9 @@ from torch.distributed.fsdp import (
     MixedPrecisionPolicy,
     OffloadPolicy,
 )
-from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     _div_if_needed,
     _get_gradient_divide_factors,
-    DefaultAllGather,
-    DefaultReduceScatter,
     foreach_all_gather,
     foreach_all_gather_copy_out,
     foreach_reduce,
@@ -59,14 +50,8 @@ from torch.testing._internal.common_fsdp import (
     patch_reshard,
     patch_unshard,
 )
-from torch.testing._internal.common_utils import (
-    run_tests,
-    TEST_WITH_ROCM,
-    TEST_XPU,
-    xfailIf,
-)
+from torch.testing._internal.common_utils import run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
-    FeedForward,
     ModelArgs,
     Transformer,
     TransformerBlock,
@@ -177,7 +162,6 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
         all_gather_stream,
     ):
         def all_gather(fsdp_param_group: FSDPParamGroup, group: dist.ProcessGroup):
-            all_gather_comm = DefaultAllGather()
             all_gather_result = foreach_all_gather(
                 fsdp_param_group.fsdp_params,
                 group,
@@ -185,7 +169,6 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
                 all_gather_copy_in_stream=all_gather_copy_in_stream,
                 all_gather_stream=all_gather_stream,
                 device=self.device,
-                all_gather_comm=all_gather_comm,
             )
             foreach_all_gather_copy_out(all_gather_result, fsdp_params, group)
             # Transition to unsharded state to register unsharded parameters
@@ -278,7 +261,6 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
         group = fsdp_param_group.mesh_info.shard_process_group
         self.assertEqual(group.size(), self.world_size)
         all_reduce_stream = device_module.Stream()
-        comm = DefaultReduceScatter()
         (
             _,
             _,
@@ -291,7 +273,6 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
             unsharded_grads,
             group,
             reduce_scatter_stream,
-            comm,
             orig_dtype=orig_params[0].dtype,
             reduce_dtype=reduce_scatter_dtype,
             device=self.device,
@@ -425,49 +406,24 @@ class TestFullyShardCommunication(FSDPTest):
         )
 
     @skip_if_lt_x_gpu(2)
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/1571
     def test_set_reduce_scatter_divide_factor(self):
         self.run_subtests(
-            {
-                "divide_factor": [self.world_size * 2, self.world_size],
-                "mesh_shape": [
-                    (self.world_size,),
-                    (self.world_size // 2, 2),
-                    (self.world_size, 1),
-                ],
-            },
+            {"divide_factor": [self.world_size * 2, self.world_size]},
             self._test_set_reduce_scatter_divide_factor,
         )
-        self.run_subtests(
-            {"divide_factor": [self.world_size]},
-            self._test_set_reduce_scatter_divide_factor_mixed_prevision,
-        )
 
-    def _test_set_reduce_scatter_divide_factor(
-        self, divide_factor: float, mesh_shape: tuple[int] | tuple[int, int]
-    ):
+    def _test_set_reduce_scatter_divide_factor(self, divide_factor: float):
         torch.manual_seed(42)
         model_args = ModelArgs(dropout_p=0.0, weight_tying=False)
         model = Transformer(model_args)
         ref_model = copy.deepcopy(model).to(device_type)
         ref_optim = torch.optim.AdamW(ref_model.parameters(), lr=1e-2)
-        mesh_dim_names = ("outer",) if len(mesh_shape) == 1 else ("outer", "inner")
-        mesh = init_device_mesh(
-            device_type.type, mesh_shape, mesh_dim_names=mesh_dim_names
-        )
         for module in model.modules():
             if isinstance(module, TransformerBlock):
-                fully_shard(module, reshard_after_forward=False, mesh=mesh)
-        model = fully_shard(model, reshard_after_forward=False, mesh=mesh)
+                fully_shard(module, reshard_after_forward=False)
+        model = fully_shard(model, reshard_after_forward=False)
         optim = torch.optim.AdamW(model.parameters(), lr=1e-2)
-        model.set_gradient_divide_factor(divide_factor)
-
-        # Get ref_model params which should have the specific division factor applied
-        block_params = set()
-        for ref_mod in ref_model.modules():
-            if isinstance(ref_mod, TransformerBlock):
-                block_params.update(ref_mod.parameters())
-        non_block_params = set(ref_model.parameters()) - block_params
+        model.set_reduce_scatter_divide_factor(divide_factor)
 
         torch.manual_seed(42 + self.rank)
         inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device_type.type)
@@ -476,65 +432,14 @@ class TestFullyShardCommunication(FSDPTest):
             ref_loss = ref_model(inp).sum()
             ref_loss.backward()
             for param in ref_model.parameters():
-                factor = divide_factor if param in non_block_params else self.world_size
-                param.grad.mul_(1.0 / factor)
-                dist.all_reduce(param.grad)
-            loss = model(inp).sum()
-            loss.backward()
-            ref_optim.step()
-            optim.step()
-            self.assertEqual(ref_loss, loss)
-            # Check parity before calling zero_grad so that grads are also checked
-            check_sharded_parity(self, ref_model, model)
-            ref_optim.zero_grad()
-            optim.zero_grad()
-
-    def _test_set_reduce_scatter_divide_factor_mixed_prevision(
-        self, divide_factor: float
-    ):
-        torch.manual_seed(42)
-        param_dtype = torch.bfloat16
-        reduce_dtype = torch.float32
-        mp_policy = MixedPrecisionPolicy(
-            param_dtype=param_dtype, reduce_dtype=reduce_dtype
-        )
-        model = nn.Sequential(*[MLP(16) for _ in range(3)])
-        ref_model = copy.deepcopy(model).to(device_type)
-        ref_model_bf16 = copy.deepcopy(ref_model).to(param_dtype)
-        ref_optim = torch.optim.AdamW(ref_model.parameters(), lr=1e-2)
-        for mlp in model:
-            fully_shard(mlp, mp_policy=mp_policy)
-        model = fully_shard(model, mp_policy=mp_policy)
-        optim = torch.optim.AdamW(model.parameters(), lr=1e-2)
-        model.set_gradient_divide_factor(divide_factor)
-
-        torch.manual_seed(42 + self.rank)
-        inp = torch.randn((4, 16), device=device_type.type, dtype=param_dtype)
-
-        for _ in range(10):
-            loss = model(inp).sum()
-            loss.backward()
-            optim.step()
-            optim.zero_grad()
-
-            ref_loss = ref_model_bf16(inp.to(param_dtype)).sum()
-            ref_loss.backward()
-            for param in ref_model_bf16.parameters():
-                param.grad.data = param.grad.to(torch.float32)
                 param.grad.mul_(1.0 / divide_factor)
                 dist.all_reduce(param.grad)
-            for param_fp32, param_bf16 in zip(
-                ref_model.parameters(), ref_model_bf16.parameters()
-            ):
-                param_fp32.grad = param_bf16.grad
-                param_bf16.grad = None
+            loss = model(inp).sum()
+            loss.backward()
             ref_optim.step()
-            for param_fp32, param_bf16 in zip(
-                ref_model.parameters(), ref_model_bf16.parameters()
-            ):
-                param_bf16.detach().copy_(param_fp32)
+            optim.step()
             ref_optim.zero_grad()
-
+            optim.zero_grad()
             self.assertEqual(ref_loss, loss)
             check_sharded_parity(self, ref_model, model)
 
@@ -1042,222 +947,6 @@ class TestFullyShardPrefetch(FSDPTest):
             events.clear()
 
     @skip_if_lt_x_gpu(2)
-    def test_set_modules_to_backward_prefetch_inside_ac(self):
-        n_layers = 3
-        reshard_after_forward = True
-        # use checkpoint wrapper instead of torch.utils
-        model_args = ModelArgs(n_layers=n_layers, checkpoint_activations=False)
-        model = Transformer(model_args)
-        apply_activation_checkpointing(
-            model, check_fn=lambda m: isinstance(m, TransformerBlock)
-        )
-        apply_activation_checkpointing(
-            model, check_fn=lambda m: isinstance(m, FeedForward)
-        )
-        fully_shard([model.tok_embeddings, model.pos_embeddings])
-        for layer in model.layers:
-            # mimic fully_shard(layer.moe.experts)
-            fully_shard(
-                layer.feed_forward.w1, reshard_after_forward=reshard_after_forward
-            )
-            fully_shard(layer, reshard_after_forward=reshard_after_forward)
-        fully_shard(
-            [model.norm, model.output], reshard_after_forward=reshard_after_forward
-        )
-        fully_shard(model, reshard_after_forward=reshard_after_forward)
-        inp = torch.randint(
-            0,
-            model_args.vocab_size,
-            (2, model_args.max_seq_len),
-            device=device_type.type,
-        )
-
-        def set_backward_prefetch(model: Transformer) -> None:
-            # tell pyre model.set_modules_to_backward_prefetch is available
-            assert isinstance(model, FSDPModule)
-            assert isinstance(model.output, FSDPModule)
-
-            # mimic deepseek MOE
-            # prefetch layer - 1 and its feedforward before cpu sync during a2a
-            reversed_transformer_blocks = list(reversed(model.layers))
-            prev_transformer_blocks = reversed_transformer_blocks[1:] + [None]
-
-            if (
-                model.norm is not None
-                and model.output is not None
-                and len(model.layers) > 0
-            ):
-                assert isinstance(reversed_transformer_blocks[0], FSDPModule)
-                model.output.set_modules_to_backward_prefetch(
-                    [reversed_transformer_blocks[0]]
-                )
-
-            for transformer_block, prev_transformer_block in zip(
-                reversed_transformer_blocks, prev_transformer_blocks
-            ):
-                assert isinstance(transformer_block, FSDPModule)
-                if prev_transformer_block is not None:
-                    assert isinstance(prev_transformer_block, FSDPModule)
-                    assert hasattr(prev_transformer_block.feed_forward, "w1")
-                    assert isinstance(
-                        prev_transformer_block.feed_forward.w1, FSDPModule
-                    )
-                    transformer_block.set_modules_to_backward_prefetch(
-                        [
-                            prev_transformer_block,
-                            prev_transformer_block.feed_forward.w1,
-                        ]
-                    )
-                elif model.tok_embeddings is not None:
-                    assert isinstance(model.tok_embeddings, FSDPModule)
-                    transformer_block.set_modules_to_backward_prefetch(
-                        [model.tok_embeddings]
-                    )
-
-        events: list[EventType] = []
-        unshard_with_record = self._get_unshard_with_record(
-            FSDPParamGroup.unshard, events
-        )
-        reshard_with_record = self._get_reshard_with_record(
-            FSDPParamGroup.reshard, events
-        )
-        with (
-            patch_unshard(unshard_with_record),
-            patch_reshard(reshard_with_record),
-        ):
-            loss = model(inp)
-            events.clear()
-            loss.sum().backward()
-            expected_backward_events = [
-                ("unshard", "norm, output", TrainingState.PRE_BACKWARD),
-                ("unshard", "layers.2", TrainingState.PRE_BACKWARD),
-                ("reshard", "norm, output", TrainingState.POST_BACKWARD),
-                # layers.2 prefetch w1
-                (
-                    "unshard",
-                    "layers.2._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.PRE_BACKWARD,
-                ),
-                # layers.2.w1 prefetch layers.1
-                ("unshard", "layers.1", TrainingState.PRE_BACKWARD),
-                (
-                    "reshard",
-                    "layers.2._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.POST_BACKWARD,
-                ),
-                ("reshard", "layers.2", TrainingState.POST_BACKWARD),
-                (
-                    "unshard",
-                    "layers.1._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.PRE_BACKWARD,
-                ),
-                ("unshard", "layers.0", TrainingState.PRE_BACKWARD),
-                (
-                    "reshard",
-                    "layers.1._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.POST_BACKWARD,
-                ),
-                ("reshard", "layers.1", TrainingState.POST_BACKWARD),
-                (
-                    "unshard",
-                    "layers.0._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.PRE_BACKWARD,
-                ),
-                (
-                    "unshard",
-                    "tok_embeddings, pos_embeddings",
-                    TrainingState.PRE_BACKWARD,
-                ),
-                (
-                    "reshard",
-                    "layers.0._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.POST_BACKWARD,
-                ),
-                ("reshard", "layers.0", TrainingState.POST_BACKWARD),
-                (
-                    "reshard",
-                    "tok_embeddings, pos_embeddings",
-                    TrainingState.POST_BACKWARD,
-                ),
-                (
-                    "reshard",
-                    "tok_embeddings, pos_embeddings",
-                    TrainingState.POST_BACKWARD,
-                ),
-                ("reshard", "norm, output", TrainingState.POST_BACKWARD),
-            ]
-            self.assertEqual(events, expected_backward_events)
-            events.clear()
-
-            set_backward_prefetch(model)
-            loss = model(inp)
-            events.clear()
-            loss.sum().backward()
-            expected_backward_events = [
-                ("unshard", "norm, output", TrainingState.PRE_BACKWARD),
-                # root explicit prefetch layers.2
-                ("unshard", "layers.2", TrainingState.PRE_BACKWARD),
-                ("reshard", "norm, output", TrainingState.POST_BACKWARD),
-                # layers.2 prefetch layers.1 and feed_forward
-                ("unshard", "layers.1", TrainingState.PRE_BACKWARD),
-                (
-                    "unshard",
-                    "layers.1._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.PRE_BACKWARD,
-                ),
-                # AC recompute_fn
-                (
-                    "unshard",
-                    "layers.2._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.FORWARD,
-                ),
-                (
-                    "reshard",
-                    "layers.2._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.POST_BACKWARD,
-                ),
-                ("reshard", "layers.2", TrainingState.POST_BACKWARD),
-                # layers.1 prefetch layers.0
-                ("unshard", "layers.0", TrainingState.PRE_BACKWARD),
-                (
-                    "unshard",
-                    "layers.0._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.PRE_BACKWARD,
-                ),
-                (
-                    "reshard",
-                    "layers.1._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.POST_BACKWARD,
-                ),
-                ("reshard", "layers.1", TrainingState.POST_BACKWARD),
-                # layers.0 prefetch embeddings
-                (
-                    "unshard",
-                    "tok_embeddings, pos_embeddings",
-                    TrainingState.PRE_BACKWARD,
-                ),
-                (
-                    "reshard",
-                    "layers.0._checkpoint_wrapped_module.feed_forward._checkpoint_wrapped_module.w1",
-                    TrainingState.POST_BACKWARD,
-                ),
-                ("reshard", "layers.0", TrainingState.POST_BACKWARD),
-                (
-                    "reshard",
-                    "tok_embeddings, pos_embeddings",
-                    TrainingState.POST_BACKWARD,
-                ),
-                (
-                    "reshard",
-                    "tok_embeddings, pos_embeddings",
-                    TrainingState.POST_BACKWARD,
-                ),
-                ("reshard", "norm, output", TrainingState.POST_BACKWARD),
-            ]
-            self.assertEqual(events, expected_backward_events)
-            events.clear()
-
-    @skip_if_lt_x_gpu(2)
     def test_fully_shard_multi_module_backward_prefetch(self):
         n_layers = 5
         model_args = ModelArgs(n_layers=n_layers, checkpoint_activations=True)
@@ -1665,37 +1354,14 @@ class TestFullyShardAllocFromPG(FSDPTest):
         with open(self.nccl_log_dir.name + "/nccl_log") as f:
             self.assertRegex(f.read(), self.MEMORY_REGISTER_RE)
 
-    @skip_if_lt_x_gpu(2)
-    def test_exception_when_used_together_with_comm_hooks(self):
-        model = nn.Linear(16, 16)
-        model = fully_shard(model)
-        # ok
-        model.set_allocate_memory_from_process_group_for_comm(True)
-
-        # setting custom hook after is also ok
-        # (overrides set_allocate_memory_from_process_group_for_comm)
-        mock_all_gather = MagicMock(spec=AllGather)
-        model.set_custom_all_gather(mock_all_gather)
-
-        # setting this after custom comm is used is ko
-        with self.assertRaises(AssertionError):
-            model.set_allocate_memory_from_process_group_for_comm(True)
-
 
 class TestFullyShardForceSumReduction(FSDPTest):
     # The messages might change when we move to a different NCCL version.
     # Please update this test if it starts failing.
-
-    if TEST_WITH_ROCM and torch.cuda.nccl.version()[:2] >= (2, 27):
-        COLLECTIVE_RE = (
-            r"NCCL INFO {coll}: opCount [0-9a-f]+ sendbuff 0x[0-9a-f]+ recvbuff 0x[0-9a-f]+ acc \(nil\) "
-            "count {count} datatype [0-9]+ op {reduce_op} root [0-9]+ comm 0x[0-9a-f]+"
-        )
-    else:
-        COLLECTIVE_RE = (
-            "NCCL INFO {coll}: opCount [0-9a-f]+ sendbuff 0x[0-9a-f]+ recvbuff 0x[0-9a-f]+ "
-            "count {count} datatype [0-9]+ op {reduce_op} root [0-9]+ comm 0x[0-9a-f]+"
-        )
+    COLLECTIVE_RE = (
+        "NCCL INFO {coll}: opCount [0-9a-f]+ sendbuff 0x[0-9a-f]+ recvbuff 0x[0-9a-f]+ "
+        "count {count} datatype [0-9]+ op {reduce_op} root [0-9]+ comm 0x[0-9a-f]+"
+    )
     # See here for the numerical values for each reduction op:
     # https://github.com/NVIDIA/nccl/blob/72d2432094d6ae36abd6e511c3a16a2d052dbf94/src/nccl.h.in#L260-L275
     SUM_REDUCTION = 0
@@ -1711,9 +1377,6 @@ class TestFullyShardForceSumReduction(FSDPTest):
 
     # Test reduce-scatter only on plain FSDP on 2 GPUs
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(
-        TEST_XPU, "Related environment variable is not supported with XCCL"
-    )
     def test_fully_shard_force_sum_reduce_scatter(self):
         torch.manual_seed(42)
         model_args = ModelArgs()
@@ -1766,9 +1429,6 @@ class TestFullyShardForceSumReduction(FSDPTest):
 
     # Test both reduce-scatter and all-reduce on HSDP (DDP+FSDP) on 4 GPUs
     @skip_if_lt_x_gpu(4)
-    @unittest.skipIf(
-        TEST_XPU, "Related environment variable is not supported with XCCL"
-    )
     def test_fully_shard_force_sum_both_reductions(self):
         mesh = init_device_mesh(
             device_type.type, (2, self.world_size // 2), mesh_dim_names=("ddp", "fsdp")
@@ -1831,55 +1491,6 @@ class TestFullyShardForceSumReduction(FSDPTest):
         # Now we should also have SUM
         self.assertRegex(logs, reduce_scatter_sum_re)
         self.assertRegex(logs, all_reduce_sum_re)
-
-
-class TestFullyShardReduceOpWorldSize1(FSDPTest):
-    @property
-    def world_size(self) -> int:
-        return 1
-
-    def test_size1_reduceop(self):
-        from torch.distributed.distributed_c10d import ReduceOp
-
-        model = nn.Linear(1024, 1025)
-        ref_model = copy.deepcopy(model).to(device_type)
-        ref_optim = torch.optim.Adam(ref_model.parameters())
-        fully_shard(
-            model,
-            mesh=init_device_mesh(device_type.type, (1,)),
-            reshard_after_forward=False,
-        )
-        optim = torch.optim.Adam(model.parameters())
-
-        inp = torch.randn(1025, 1024, device=device_type.type)
-        for _ in range(3):
-            ref_optim.zero_grad()
-            ref_loss = ref_model(inp).sum()
-            ref_loss.backward()
-            for param in ref_model.parameters():
-                dist.all_reduce(param.grad, op=dist.ReduceOp.SUM)
-            ref_optim.step()
-
-            optim.zero_grad()
-            loss = model(inp).sum()
-            loss.backward()
-            optim.step()
-            self.assertEqual(loss, ref_loss)
-            self.assertEqual(
-                model.bias.grad._local_tensor,
-                ref_model.bias.grad,
-            )
-
-        state = model._get_fsdp_state()
-        fsdp_param_group = state._fsdp_param_group
-        group = fsdp_param_group.mesh_info.shard_process_group
-        (
-            _,
-            _,
-            _,
-            all_reduce_op,
-        ) = _get_gradient_divide_factors(group, None, torch.float32)
-        self.assertEqual(all_reduce_op, ReduceOp.SUM)
 
 
 if __name__ == "__main__":

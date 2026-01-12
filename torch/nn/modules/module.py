@@ -6,8 +6,8 @@ import itertools
 import warnings
 import weakref
 from collections import namedtuple, OrderedDict
-from collections.abc import Callable, Iterator, Mapping
-from typing import Any, Optional, overload, TypeVar, Union
+from collections.abc import Iterator, Mapping
+from typing import Any, Callable, Optional, overload, TypeVar, Union
 from typing_extensions import Self
 
 import torch
@@ -38,13 +38,11 @@ T = TypeVar("T", bound="Module")
 
 
 class _IncompatibleKeys(
-    # pyrefly: ignore [invalid-inheritance]
     namedtuple("IncompatibleKeys", ["missing_keys", "unexpected_keys"]),
 ):
     __slots__ = ()
 
-    def __repr__(self) -> str:
-        # pyrefly: ignore [missing-attribute]
+    def __repr__(self):
         if not self.missing_keys and not self.unexpected_keys:
             return "<All keys matched successfully>"
         return super().__repr__()
@@ -72,7 +70,7 @@ _global_parameter_registration_hooks: dict[int, Callable] = OrderedDict()
 
 
 class _WrappedHook:
-    def __init__(self, hook: Callable, module: Optional["Module"] = None) -> None:
+    def __init__(self, hook: Callable, module: Optional["Module"] = None):
         self.hook: Callable = hook
         functools.update_wrapper(self, hook)
 
@@ -93,7 +91,6 @@ class _WrappedHook:
     def __getstate__(self) -> dict:
         result = {"hook": self.hook, "with_module": self.with_module}
         if self.with_module:
-            # pyrefly: ignore [unsupported-operation]
             result["module"] = self.module()
 
         return result
@@ -294,7 +291,7 @@ def register_module_forward_hook(
 
 
 def register_module_backward_hook(
-    hook: Callable[["Module", _grad_t, _grad_t], None | _grad_t],
+    hook: Callable[["Module", _grad_t, _grad_t], Union[None, _grad_t]],
 ) -> RemovableHandle:
     r"""Register a backward hook common to all the modules.
 
@@ -323,7 +320,7 @@ def register_module_backward_hook(
 
 
 def register_module_full_backward_pre_hook(
-    hook: Callable[["Module", _grad_t], None | _grad_t],
+    hook: Callable[["Module", _grad_t], Union[None, _grad_t]],
 ) -> RemovableHandle:
     r"""Register a backward pre-hook common to all the modules.
 
@@ -350,7 +347,7 @@ def register_module_full_backward_pre_hook(
 
 
 def register_module_full_backward_hook(
-    hook: Callable[["Module", _grad_t, _grad_t], None | _grad_t],
+    hook: Callable[["Module", _grad_t, _grad_t], Union[None, _grad_t]],
 ) -> RemovableHandle:
     r"""Register a backward hook common to all the modules.
 
@@ -479,7 +476,7 @@ class Module:
     call_super_init: bool = False
     _compiled_call_impl: Optional[Callable] = None
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args, **kwargs) -> None:
         """Initialize internal Module state, shared by both nn.Module and ScriptModule."""
         torch._C._log_api_usage_once("python.nn_module")
 
@@ -571,9 +568,7 @@ class Module:
             raise KeyError('buffer name can\'t be empty string ""')
         elif hasattr(self, name) and name not in self._buffers:
             raise KeyError(f"attribute '{name}' already exists")
-        elif tensor is not None and not (
-            isinstance(tensor, torch.Tensor) or hasattr(tensor, "__torch_function__")
-        ):
+        elif tensor is not None and not isinstance(tensor, torch.Tensor):
             raise TypeError(
                 f"cannot assign '{torch.typename(tensor)}' object to buffer '{name}' "
                 "(torch Tensor or None required)"
@@ -932,12 +927,8 @@ class Module:
             for module in self.children():
                 module._apply(fn)
 
-        from torch._subclasses.fake_tensor import FakeTensor
-
-        def compute_should_use_set_data(tensor, tensor_applied) -> bool:
-            if torch._has_compatible_shallow_copy_type(
-                tensor, tensor_applied
-            ) and not isinstance(tensor_applied, FakeTensor):
+        def compute_should_use_set_data(tensor, tensor_applied):
+            if torch._has_compatible_shallow_copy_type(tensor, tensor_applied):
                 # If the new tensor has compatible tensor type as the existing tensor,
                 # the current behavior is to change the tensor in-place using `.data =`,
                 # and the future behavior is to overwrite the existing tensor. However,
@@ -964,6 +955,8 @@ class Module:
                 param_applied = fn(param)
             p_should_use_set_data = compute_should_use_set_data(param, param_applied)
 
+            from torch._subclasses.fake_tensor import FakeTensor
+
             # subclasses may have multiple child tensors so we need to use swap_tensors
             p_should_use_swap_tensors = (
                 should_use_swap_tensors
@@ -979,9 +972,7 @@ class Module:
                         # Decrement use count of the gradient by setting to None
                         param.grad = None
                     param_applied = torch.nn.Parameter(
-                        # pyrefly: ignore [bad-argument-type]
-                        param_applied,
-                        requires_grad=param.requires_grad,
+                        param_applied, requires_grad=param.requires_grad
                     )
                     torch.utils.swap_tensors(param, param_applied)
                 except Exception as e:
@@ -992,13 +983,11 @@ class Module:
                     ) from e
                 out_param = param
             elif p_should_use_set_data:
-                # pyrefly: ignore [bad-assignment]
                 param.data = param_applied
                 out_param = param
             else:
                 assert isinstance(param, Parameter)
                 assert param.is_leaf
-                # pyrefly: ignore [bad-argument-type]
                 out_param = Parameter(param_applied, param.requires_grad)
                 self._parameters[key] = out_param
 
@@ -1049,7 +1038,7 @@ class Module:
             >>> @torch.no_grad()
             >>> def init_weights(m):
             >>>     print(m)
-            >>>     if type(m) is nn.Linear:
+            >>>     if type(m) == nn.Linear:
             >>>         m.weight.fill_(1.0)
             >>>         print(m.weight)
             >>> net = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
@@ -1073,7 +1062,7 @@ class Module:
         fn(self)
         return self
 
-    def cuda(self, device: Optional[int | device] = None) -> Self:
+    def cuda(self, device: Optional[Union[int, device]] = None) -> Self:
         r"""Move all model parameters and buffers to the GPU.
 
         This also makes associated parameters and buffers different objects. So
@@ -1092,7 +1081,7 @@ class Module:
         """
         return self._apply(lambda t: t.cuda(device))
 
-    def ipu(self, device: Optional[int | device] = None) -> Self:
+    def ipu(self, device: Optional[Union[int, device]] = None) -> Self:
         r"""Move all model parameters and buffers to the IPU.
 
         This also makes associated parameters and buffers different objects. So
@@ -1111,7 +1100,7 @@ class Module:
         """
         return self._apply(lambda t: t.ipu(device))
 
-    def xpu(self, device: Optional[int | device] = None) -> Self:
+    def xpu(self, device: Optional[Union[int, device]] = None) -> Self:
         r"""Move all model parameters and buffers to the XPU.
 
         This also makes associated parameters and buffers different objects. So
@@ -1130,7 +1119,7 @@ class Module:
         """
         return self._apply(lambda t: t.xpu(device))
 
-    def mtia(self, device: Optional[int | device] = None) -> Self:
+    def mtia(self, device: Optional[Union[int, device]] = None) -> Self:
         r"""Move all model parameters and buffers to the MTIA.
 
         This also makes associated parameters and buffers different objects. So
@@ -1160,7 +1149,7 @@ class Module:
         """
         return self._apply(lambda t: t.cpu())
 
-    def type(self, dst_type: dtype | str) -> Self:
+    def type(self, dst_type: Union[dtype, str]) -> Self:
         r"""Casts all parameters and buffers to :attr:`dst_type`.
 
         .. note::
@@ -1337,9 +1326,7 @@ class Module:
 
         """
         device, dtype, non_blocking, convert_to_format = torch._C._nn._parse_to(
-            # pyrefly: ignore [not-iterable]
-            *args,
-            **kwargs,
+            *args, **kwargs
         )
 
         if dtype is not None:
@@ -1353,8 +1340,7 @@ class Module:
                     "Complex modules are a new feature under active development whose design may change, "
                     "and some modules might not work as expected when using complex tensors as parameters or buffers. "
                     "Please file an issue at https://github.com/pytorch/pytorch/issues/new?template=bug-report.yml "
-                    "if a complex module does not work as expected.",
-                    stacklevel=2,
+                    "if a complex module does not work as expected."
                 )
 
         def convert(t):
@@ -1384,7 +1370,7 @@ class Module:
 
     def register_full_backward_pre_hook(
         self,
-        hook: Callable[["Module", _grad_t], None | _grad_t],
+        hook: Callable[["Module", _grad_t], Union[None, _grad_t]],
         prepend: bool = False,
     ) -> RemovableHandle:
         r"""Register a backward pre-hook on the module.
@@ -1432,7 +1418,7 @@ class Module:
         return handle
 
     def register_backward_hook(
-        self, hook: Callable[["Module", _grad_t, _grad_t], None | _grad_t]
+        self, hook: Callable[["Module", _grad_t, _grad_t], Union[None, _grad_t]]
     ) -> RemovableHandle:
         r"""Register a backward hook on the module.
 
@@ -1459,7 +1445,7 @@ class Module:
 
     def register_full_backward_hook(
         self,
-        hook: Callable[["Module", _grad_t, _grad_t], None | _grad_t],
+        hook: Callable[["Module", _grad_t, _grad_t], Union[None, _grad_t]],
         prepend: bool = False,
     ) -> RemovableHandle:
         r"""Register a backward hook on the module.
@@ -1550,7 +1536,7 @@ class Module:
 
         return backward_pre_hooks
 
-    def _maybe_warn_non_full_backward_hook(self, inputs, result, grad_fn) -> None:
+    def _maybe_warn_non_full_backward_hook(self, inputs, result, grad_fn):
         if not isinstance(result, torch.Tensor):
             if not (
                 isinstance(result, tuple)
@@ -1623,9 +1609,12 @@ class Module:
 
     def register_forward_pre_hook(
         self,
-        hook: Callable[[T, tuple[Any, ...]], Optional[Any]]
-        | Callable[
-            [T, tuple[Any, ...], dict[str, Any]], Optional[tuple[Any, dict[str, Any]]]
+        hook: Union[
+            Callable[[T, tuple[Any, ...]], Optional[Any]],
+            Callable[
+                [T, tuple[Any, ...], dict[str, Any]],
+                Optional[tuple[Any, dict[str, Any]]],
+            ],
         ],
         *,
         prepend: bool = False,
@@ -1686,8 +1675,10 @@ class Module:
 
     def register_forward_hook(
         self,
-        hook: Callable[[T, tuple[Any, ...], Any], Optional[Any]]
-        | Callable[[T, tuple[Any, ...], dict[str, Any], Any], Optional[Any]],
+        hook: Union[
+            Callable[[T, tuple[Any, ...], Any], Optional[Any]],
+            Callable[[T, tuple[Any, ...], dict[str, Any], Any], Optional[Any]],
+        ],
         *,
         prepend: bool = False,
         with_kwargs: bool = False,
@@ -1759,7 +1750,11 @@ class Module:
         if recording_scopes:
             # type ignore was added because at this point one knows that
             # torch.jit._trace._trace_module_map is not Optional and has type Dict[Any, Any]
-            name = torch.jit._trace._trace_module_map.get(self, None)  # type: ignore[operator, union-attr]
+            name = (
+                torch.jit._trace._trace_module_map[self]  # type: ignore[index]
+                if self in torch.jit._trace._trace_module_map  # type: ignore[operator]
+                else None
+            )  # noqa: B950
             if name:
                 tracing_state.push_scope(name)
             else:
@@ -1851,7 +1846,7 @@ class Module:
                 if not isinstance(result, (torch.Tensor, tuple)):
                     warnings.warn("For backward hooks to be called,"
                                   " module output should be a Tensor or a tuple of Tensors"
-                                  f" but received {type(result)}", stacklevel=2)
+                                  f" but received {type(result)}")
                 result = bw_hook.setup_output_hook(result)
 
             # Handle the non-full backward hooks
@@ -1894,7 +1889,7 @@ class Module:
                             result = hook_result
                     except Exception as e:
                         warnings.warn("global module forward hook with ``always_call=True`` raised an exception "
-                                      f"that was silenced as another error was raised in forward: {str(e)}", stacklevel=2)
+                                      f"that was silenced as another error was raised in forward: {str(e)}")
                         continue
 
             for hook_id, hook in self._forward_hooks.items():
@@ -1908,7 +1903,7 @@ class Module:
                             result = hook_result
                     except Exception as e:
                         warnings.warn("module forward hook with ``always_call=True`` raised an exception "
-                                      f"that was silenced as another error was raised in forward: {str(e)}", stacklevel=2)
+                                      f"that was silenced as another error was raised in forward: {str(e)}")
                         continue
             # raise exception raised in try block
             raise
@@ -1969,7 +1964,7 @@ class Module:
         )
 
     def __setattr__(self, name: str, value: Union[Tensor, "Module"]) -> None:
-        def remove_from(*dicts_or_sets) -> None:
+        def remove_from(*dicts_or_sets):
             for d in dicts_or_sets:
                 if name in d:
                     if isinstance(d, dict):
@@ -2029,10 +2024,7 @@ class Module:
             else:
                 buffers = self.__dict__.get("_buffers")
                 if isinstance(value, Buffer) or buffers is not None and name in buffers:
-                    if value is not None and not (
-                        isinstance(value, torch.Tensor)
-                        or hasattr(value, "__torch_function__")
-                    ):
+                    if value is not None and not isinstance(value, torch.Tensor):
                         raise TypeError(
                             f"cannot assign '{torch.typename(value)}' as buffer '{name}' "
                             "(torch.nn.Buffer, torch.Tensor or None expected)"
@@ -2073,7 +2065,7 @@ class Module:
                 else:
                     super().__setattr__(name, value)
 
-    def __delattr__(self, name) -> None:
+    def __delattr__(self, name):
         if name in self._parameters:
             del self._parameters[name]
         elif name in self._buffers:
@@ -2140,7 +2132,7 @@ class Module:
         self._state_dict_pre_hooks[handle.id] = hook
         return handle
 
-    def _save_to_state_dict(self, destination, prefix, keep_vars) -> None:
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
         r"""Save module state to the `destination` dictionary.
 
         The `destination` dictionary will contain the state
@@ -2254,7 +2246,6 @@ class Module:
 
         if destination is None:
             destination = OrderedDict()
-            # pyrefly: ignore [missing-attribute]
             destination._metadata = OrderedDict()
 
         local_metadata = dict(version=self._version)
@@ -2351,7 +2342,7 @@ class Module:
         missing_keys,
         unexpected_keys,
         error_msgs,
-    ) -> None:
+    ):
         r"""Copy parameters and buffers from :attr:`state_dict` into only this module, but not its descendants.
 
         This is called on every submodule
@@ -2404,9 +2395,7 @@ class Module:
             if k not in self._non_persistent_buffers_set
         }
         local_name_params = itertools.chain(
-            self._parameters.items(),
-            # pyrefly: ignore [bad-argument-type]
-            persistent_buffers.items(),
+            self._parameters.items(), persistent_buffers.items()
         )
         local_state = {k: v for k, v in local_name_params if v is not None}
         assign_to_params_buffers = local_metadata.get("assign_to_params_buffers", False)
@@ -2433,7 +2422,6 @@ class Module:
                     not is_param_lazy
                     and len(param.shape) == 0
                     and len(input_param.shape) == 1
-                    and input_param.shape[0] == 1
                 ):
                     input_param = input_param[0]
 
@@ -2454,8 +2442,7 @@ class Module:
                         f"for {key}: copying from a non-meta parameter in the checkpoint to a meta "
                         "parameter in the current model, which is a no-op. (Did you mean to "
                         "pass `assign=True` to assign items in the state dictionary to their "
-                        "corresponding key in the module instead of copying them in place?)",
-                        stacklevel=2,
+                        "corresponding key in the module instead of copying them in place?)"
                     )
 
                 try:
@@ -2517,7 +2504,7 @@ class Module:
             unexpected_keys.append(extra_state_key)
 
         if strict:
-            for key in state_dict:
+            for key in state_dict.keys():
                 if key.startswith(prefix) and key != extra_state_key:
                     input_name = key[len(prefix) :].split(".", 1)
                     # Must be Module if it have attributes
@@ -2581,7 +2568,7 @@ class Module:
             # mypy isn't aware that "_metadata" exists in state_dict
             state_dict._metadata = metadata  # type: ignore[attr-defined]
 
-        def load(module, local_state_dict, prefix="") -> None:
+        def load(module, local_state_dict, prefix=""):
             local_metadata = {} if metadata is None else metadata.get(prefix[:-1], {})
             if assign:
                 local_metadata["assign_to_params_buffers"] = assign
@@ -2954,8 +2941,7 @@ class Module:
                 "Calling .zero_grad() from a module created with nn.DataParallel() has no effect. "
                 "The parameters are copied (in a differentiable manner) from the original module. "
                 "This means they are not leaf nodes in autograd and so don't accumulate gradients. "
-                "If you need gradients in your forward method, consider using autograd.grad instead.",
-                stacklevel=2,
+                "If you need gradients in your forward method, consider using autograd.grad instead."
             )
 
         for p in self.parameters():
@@ -2985,7 +2971,7 @@ class Module:
         """
         return ""
 
-    def __repr__(self) -> str:
+    def __repr__(self):
         # We treat the extra repr like the sub-module, one item per line
         extra_lines = []
         extra_repr = self.extra_repr()
@@ -3036,7 +3022,7 @@ class Module:
 
         return replica
 
-    def compile(self, *args, **kwargs) -> None:
+    def compile(self, *args, **kwargs):
         """
         Compile this Module's forward using :func:`torch.compile`.
 

@@ -10,7 +10,6 @@ from uuid import uuid4
 
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from torch.distributed import PrefixStore, TCPStore
 from torch.distributed.checkpoint._async_executor import _AsyncCheckpointExecutor
 from torch.distributed.checkpoint.logger import _dcp_method_logger, _init_logger
 from torch.distributed.checkpoint.metadata import Metadata, STATE_DICT_TYPE
@@ -45,8 +44,6 @@ class _AsyncCheckpointRequest:
     checkpoint_request_id: _CheckpointRequestIdentifier
     storage_writer: Optional[StorageWriter] = None
     planner: Optional[SavePlanner] = None
-    no_dist: bool = False
-    use_collectives: bool = True
 
 
 @dataclass(init=False)
@@ -56,17 +53,15 @@ class _ProcessGroupInitInfo:
     world_size: int
     tcp_store_master_addr: str
     tcp_store_master_port: int
-    use_prefix_store: bool
 
     def __init__(self, process_group: Optional[dist.ProcessGroup] = None):
         self.local_rank = dist.get_node_local_rank(fallback_rank=0)
         self.global_rank = dist.get_rank(process_group)
         self.world_size = dist.get_world_size(process_group)
-        self.use_prefix_store = os.environ.get("DCP_USE_PREFIX_STORE", "0") == "1"
 
-        # Let coordinator rank find a port on the localhost.
-        # Broadcast the (master_addr, port) to all ranks; each rank in the
-        # checkpoint daemon process will use TCPStore (master_addr, port)
+        # Let coordinator rank find a free port on the localhost.
+        # Broadcast the (master_addr, free_port) to all ranks; each rank in the
+        # checkpoint daemon process will use TCPStore (master_addr, master_port)
         # for collective communication.
         dist_wrapper: _DistWrapper = _DistWrapper(
             group=process_group,
@@ -75,23 +70,10 @@ class _ProcessGroupInitInfo:
         )
 
         def get_master_addr_and_port() -> tuple[str, int]:
-            if self.use_prefix_store:
-                master_addr = os.environ.get("MASTER_ADDR")
-                master_port = os.environ.get("MASTER_PORT")
-                assert master_addr is not None, (
-                    "DCP needs MASTER_ADDR to use prefix store"
-                )
-                assert master_port is not None, (
-                    "DCP needs MASTER_PORT to use prefix store"
-                )
-                master_port = int(master_port)
-            else:
-                master_addr = os.environ.get("MASTER_ADDR")
-                if master_addr is None:
-                    master_addr = _get_fq_hostname()
-                master_port = get_free_port()
-
-            return master_addr, master_port
+            master_addr = os.environ.get("MASTER_ADDR")
+            if master_addr is None:
+                master_addr = _get_fq_hostname()
+            return master_addr, get_free_port()
 
         self.tcp_store_master_addr, self.tcp_store_master_port = dist_wrapper.broadcast(
             step="get_master_addr_and_port",
@@ -125,21 +107,13 @@ class _AsyncCheckpointProcess:
         # Wait for the checkpoint background process to initialize.
         # Using default GLOO init timeout.
         response = self._wait_for_response(timeout=1800)
-        if not response == _CheckpointSaveProcessControlOpts.INIT_COMPLETE:
-            raise AssertionError(f"Expected INIT_COMPLETE response, got {response}")
+        assert response == _CheckpointSaveProcessControlOpts.INIT_COMPLETE
 
     def __del__(self) -> None:
         if self._save_process.is_alive():
-            try:
-                logger.info("Terminating the checkpoint background process.")
-                self._send(_CheckpointSaveProcessControlOpts.TERMINATE)
-                self._save_process.join(timeout=5)
-            finally:
-                if self._save_process.is_alive():
-                    logger.warning(
-                        "Checkpoint background process is still alive after termination request. Sending SIGTERM."
-                    )
-                    self._save_process.terminate()
+            logger.info("Terminating the checkpoint background process...")
+            self._send(_CheckpointSaveProcessControlOpts.TERMINATE)
+            self._save_process.join()
 
     def _send(self, data: Any) -> None:
         self._process_pipe.send(data)
@@ -176,8 +150,6 @@ class _AsyncCheckpointProcess:
         checkpoint_id: Union[str, os.PathLike, None] = None,
         storage_writer: Optional[StorageWriter] = None,
         planner: Optional[SavePlanner] = None,
-        no_dist: bool = False,
-        use_collectives: bool = True,
     ) -> Metadata:
         # Create a unique identifier to locate requests/responses
         # from the checkpoint daemon process.
@@ -187,13 +159,10 @@ class _AsyncCheckpointProcess:
             checkpoint_request_id=checkpoint_request_id,
             storage_writer=storage_writer,
             planner=planner,
-            no_dist=no_dist,
-            use_collectives=use_collectives,
         )
         self._send(async_cp_request)
         result = self._wait_for_response()
-        if not isinstance(result, Metadata):
-            raise AssertionError(f"Expected Metadata response, got {type(result)}")
+        assert isinstance(result, Metadata)
         return result
 
     @staticmethod
@@ -203,8 +172,6 @@ class _AsyncCheckpointProcess:
         checkpoint_request_id: _CheckpointRequestIdentifier,
         storage_writer: Optional[StorageWriter] = None,
         planner: Optional[SavePlanner] = None,
-        no_dist: bool = False,
-        use_collectives: bool = True,
     ) -> Metadata:
         from torch.distributed.checkpoint.state_dict_saver import save
 
@@ -213,8 +180,6 @@ class _AsyncCheckpointProcess:
             checkpoint_id=checkpoint_request_id.checkpoint_id,
             storage_writer=storage_writer,
             planner=planner,
-            no_dist=no_dist,
-            use_collectives=use_collectives,
         )
         return metadata
 
@@ -223,8 +188,6 @@ class _AsyncCheckpointProcess:
         pg_init_info: _ProcessGroupInitInfo,
         parent_conn,
     ) -> None:
-        # Phase 1: Process Group Initialization
-        # Only needs to execute once during the lifetime of the checkpoint background process.
         try:
             _init_logger(pg_init_info.global_rank)
 
@@ -237,42 +200,16 @@ class _AsyncCheckpointProcess:
             os.environ["WORLD_SIZE"] = str(pg_init_info.world_size)
 
             logger.info(
-                "Initializing dist.ProcessGroup in checkpoint background process on port %s",
-                pg_init_info.tcp_store_master_port,
+                "Initializing dist.ProcessGroup in checkpoint background process"
             )
             # NOTE: GLOO backend is enforced here.
-            if pg_init_info.use_prefix_store:
-                logger.info(
-                    "Initializing dist.ProcessGroup in checkpoint background process with prefix store"
-                )
-                store = PrefixStore(
-                    "AsyncCheckpointProcess/",
-                    TCPStore(
-                        pg_init_info.tcp_store_master_addr,
-                        pg_init_info.tcp_store_master_port,
-                    ),
-                )
-                dist.init_process_group(
-                    backend=dist.Backend.GLOO,
-                    store=store,
-                    world_size=pg_init_info.world_size,
-                    rank=pg_init_info.global_rank,
-                )
-            else:
-                dist.init_process_group(backend=dist.Backend.GLOO)
+            dist.init_process_group(backend=dist.Backend.GLOO)
             dist.barrier()
 
             logger.info("Checkpoint background process is running...")
             parent_conn.send(_CheckpointSaveProcessControlOpts.INIT_COMPLETE)
-        except BaseException as e:  # noqa: B036
-            logger.error(
-                f"Checkpoint background process failed during initialization: {e}"  # noqa: G004
-            )
-            parent_conn.send(e)
-            return
 
-        # Phase 2: Serving Loop
-        try:
+            # Serving loop.
             while True:
                 logger.info("Waiting for checkpoint save request...")
                 obj = parent_conn.recv()
@@ -282,33 +219,27 @@ class _AsyncCheckpointProcess:
                 ):
                     logger.info("Terminating the checkpoint background process.")
                     return
-                if not isinstance(obj, _AsyncCheckpointRequest):
-                    raise AssertionError(
-                        f"Expected _AsyncCheckpointRequest, got {type(obj)}"
-                    )
+                assert isinstance(obj, _AsyncCheckpointRequest)
                 logger.info(
                     f"Received async checkpoint request with id={obj.checkpoint_request_id.checkpoint_id}"  # noqa: G004
                 )
 
-                try:
-                    response = _AsyncCheckpointProcess._execute_save(
-                        obj.staged_state_dict,
-                        checkpoint_request_id=obj.checkpoint_request_id,
-                        storage_writer=obj.storage_writer,
-                        planner=obj.planner,
-                        no_dist=obj.no_dist,
-                        use_collectives=obj.use_collectives,
-                    )
-                    parent_conn.send(response)
-                    logger.info(
-                        f"Completed checkpoint save request for checkpoint_id={obj.checkpoint_request_id}"  # noqa: G004
-                    )
-                except BaseException as e:  # noqa: B036
-                    logger.error(
-                        f"Checkpoint save failed for checkpoint_id={obj.checkpoint_request_id.checkpoint_id}: {e}"  # noqa: G004
-                    )
-                    parent_conn.send(e)
-                    # Continue serving loop - don't exit process
+                response = _AsyncCheckpointProcess._execute_save(
+                    obj.staged_state_dict,
+                    checkpoint_request_id=obj.checkpoint_request_id,
+                    storage_writer=obj.storage_writer,
+                    planner=obj.planner,
+                )
+                parent_conn.send(response)
+                logger.info(
+                    f"Submitted checkpoint save request for checkpoint_id={obj.checkpoint_request_id}"  # noqa: G004
+                )
+        except BaseException as e:
+            logger.error(
+                f"Checkpoint background process encountered an exception: {e}"  # noqa: G004
+            )
+            parent_conn.send(e)
+            raise
         finally:
             logger.info("Checkpoint background process is shutting down...")
             dist.destroy_process_group()
@@ -326,20 +257,15 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
     def _execute_save_impl(
         *,
         pg_init_info: Optional[_ProcessGroupInitInfo],
-        staging_future_or_state_dict: Union[Future[STATE_DICT_TYPE], STATE_DICT_TYPE],
+        staged_state_dict: STATE_DICT_TYPE,
         checkpoint_id: Union[str, os.PathLike, None] = None,
         storage_writer: Optional[StorageWriter] = None,
         planner: Optional[SavePlanner] = None,
         process_group: Optional[dist.ProcessGroup] = None,
-        no_dist: bool = False,
-        use_collectives: bool = True,
     ) -> Metadata:
         global _CHECKPOINT_PROCESS
         if _CHECKPOINT_PROCESS is None:
-            if pg_init_info is None:
-                raise AssertionError(
-                    "pg_init_info must not be None when _CHECKPOINT_PROCESS is None"
-                )
+            assert pg_init_info is not None
             ckpt_kwargs = {}
             if (ckpt_id := getattr(storage_writer, "checkpoint_id", None)) is not None:
                 ckpt_kwargs["checkpoint_id"] = ckpt_id
@@ -348,39 +274,26 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
             @_dcp_method_logger(**ckpt_kwargs)
             def create_checkpoint_daemon_process() -> None:
                 global _CHECKPOINT_PROCESS
-                # pyrefly: ignore [bad-argument-type]
                 _CHECKPOINT_PROCESS = _AsyncCheckpointProcess(pg_init_info=pg_init_info)
 
             create_checkpoint_daemon_process()
 
-        if _CHECKPOINT_PROCESS is None:
-            raise AssertionError(
-                "_CHECKPOINT_PROCESS must not be None after initialization"
-            )
-        staged_state_dict = (
-            staging_future_or_state_dict.result()
-            if isinstance(staging_future_or_state_dict, Future)
-            else staging_future_or_state_dict
-        )
+        assert _CHECKPOINT_PROCESS is not None
         return _CHECKPOINT_PROCESS.save(
             staged_state_dict=staged_state_dict,
             checkpoint_id=checkpoint_id,
             storage_writer=storage_writer,
             planner=planner,
-            no_dist=no_dist,
-            use_collectives=use_collectives,
         )
 
     def execute_save(
         self,
-        staging_future_or_state_dict: Union[Future[STATE_DICT_TYPE], STATE_DICT_TYPE],
+        staged_state_dict: STATE_DICT_TYPE,
         *,
         checkpoint_id: Union[str, os.PathLike, None] = None,
         storage_writer: Optional[StorageWriter] = None,
         planner: Optional[SavePlanner] = None,
         process_group: Optional[dist.ProcessGroup] = None,
-        no_dist: bool = False,
-        use_collectives: bool = True,
     ) -> Future:
         """
         NOTE:
@@ -400,19 +313,17 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
         global _CHECKPOINT_PROCESS
         pg_init_info: Optional[_ProcessGroupInitInfo] = None
         if _CHECKPOINT_PROCESS is None:
-            # Find a port on coordinator rank and broadcast
+            # Find a free port on coordinator rank and broadcast
             # to all ranks.
             pg_init_info = _ProcessGroupInitInfo(process_group)
 
         f: Future = self._executor.submit(
             self._execute_save_impl,
             pg_init_info=pg_init_info,
-            staging_future_or_state_dict=staging_future_or_state_dict,
+            staged_state_dict=staged_state_dict,
             checkpoint_id=checkpoint_id,
             storage_writer=storage_writer,
             planner=planner,
-            no_dist=no_dist,
-            use_collectives=use_collectives,
         )
         f.add_done_callback(lambda f: self._executor.shutdown(wait=False))
 

@@ -1286,7 +1286,7 @@ std::optional<int64_t> evalInt(ExprPtr e) {
   try {
     return ExprEval<SimpleIREvaluator>(cast<int64_t>(ExprHandle(std::move(e))))
         .value<int64_t>();
-  } catch (std::runtime_error&) {
+  } catch (std::runtime_error& err) {
     return std::nullopt;
   }
 }

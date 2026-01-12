@@ -1,18 +1,12 @@
 # Owner(s): ["module: inductor"]
 
-import unittest
-
 from sympy import Symbol, sympify
 
 import torch
 from torch._inductor.fx_utils import count_flops_fx, countable_fx
-from torch._inductor.utils import get_device_tflops, sympy_str, sympy_subs
+from torch._inductor.test_case import run_tests, TestCase
+from torch._inductor.utils import sympy_str, sympy_subs
 from torch._inductor.virtualized import V
-from torch.testing._internal.common_device_type import (
-    dtypes,
-    instantiate_device_type_tests,
-)
-from torch.testing._internal.common_utils import run_tests, TestCase
 
 
 class TestUtils(TestCase):
@@ -65,7 +59,7 @@ class TestUtils(TestCase):
         result = sympy_subs(expr, {Symbol("x", integer=False): Symbol("y")})
         self.assertEqual(result.name, "x")
 
-        # replaced can't be string
+        # replaced cant be string
         self.assertRaises(AssertionError, sympy_subs, expr, {"x": "y"})
 
         # replaced can be an expression
@@ -74,7 +68,7 @@ class TestUtils(TestCase):
         self.assertEqual(expr.is_integer, None)
         self.assertEqual(expr.is_nonnegative, None)
         # replace abs(x) with y
-        # propagate abs(x) sympy properties.
+        # propagte abs(x) sympy properties.
         result = sympy_subs(expr, {expr: Symbol("y")})
         self.assertEqual(result.name, "y")
         self.assertEqual(result.is_integer, None)
@@ -91,7 +85,7 @@ class TestUtils(TestCase):
 
     def test_flops_fx(self):
         def create_fx_node(
-            aten, op_overload: torch._ops.OpOverload, args, kwargs
+            aten: torch._ops.OpOverloadPacket, args, kwargs
         ) -> tuple[torch.fx.Node, torch.fx.Node]:
             node1 = torch.fx.Node(
                 graph=torch.fx.Graph(),
@@ -101,13 +95,8 @@ class TestUtils(TestCase):
                 args=args,
                 kwargs=kwargs,
             )
-            # name: str = aten.overloads()[0]
-            # if aten == torch.ops.aten.addmm:
-            #     name = "default"
-            # print(aten)
-            # print(aten.overloads())
-            # print(name)
-            # op_overload: torch._ops.OpOverload = getattr(aten, name)
+            name: str = aten.overloads()[0]
+            op_overload: torch._ops.OpOverload = getattr(aten, name)
             node2 = torch.fx.Node(
                 graph=torch.fx.Graph(),
                 name="",
@@ -124,41 +113,32 @@ class TestUtils(TestCase):
             trues = [
                 (
                     torch.ops.aten.addmm,
-                    torch.ops.aten.addmm.default,
                     (torch.Tensor(4, 4), torch.Tensor(4, 5), torch.Tensor(5, 4)),
                     {},
                 ),
                 (
                     torch.ops.aten.bmm,
-                    torch.ops.aten.bmm.default,
                     (torch.Tensor(10, 4, 5), torch.Tensor(10, 5, 4)),
                     {},
                 ),
-                (
-                    torch.ops.aten.mm,
-                    torch.ops.aten.mm.default,
-                    (torch.Tensor(2, 3), torch.Tensor(3, 2)),
-                    {},
-                ),
+                (torch.ops.aten.mm, (torch.Tensor(2, 3), torch.Tensor(3, 2)), {}),
                 (
                     torch.ops.aten.convolution,
-                    torch.ops.aten.convolution.default,
                     (
-                        torch.Tensor(2, 2, 3),
+                        torch.Tensor(2, 3, 3),
                         torch.Tensor(2, 2, 2),
                         torch.Tensor(2),
-                        (1,),
-                        (0,),
-                        (1,),
+                        (1, 1),
+                        (0, 0),
+                        (1, 1),
                         True,
-                        (0,),
+                        (0, 0),
                         1,
                     ),
                     {},
                 ),
                 (
                     torch.ops.aten._convolution,
-                    torch.ops.aten._convolution.deprecated,
                     (
                         torch.Tensor(2, 2, 2),
                         torch.Tensor(2, 2, 2),
@@ -180,19 +160,17 @@ class TestUtils(TestCase):
             falses = [
                 (
                     torch.ops.aten.add,
-                    torch.ops.aten.add.Tensor,
                     (torch.Tensor(1, 2, 3), torch.Tensor(1, 2, 3)),
                     {},
                 ),
                 (
                     torch.ops.aten.mul,
-                    torch.ops.aten.mul.Tensor,
                     (torch.Tensor(1, 2, 3), torch.Tensor(1, 2, 3)),
                     {},
                 ),
             ]
-            for t, t2, args, kwargs in trues:
-                fx_node_1, fx_node_2 = create_fx_node(t, t2, args, kwargs)
+            for t, args, kwargs in trues:
+                fx_node_1, fx_node_2 = create_fx_node(t, args, kwargs)
                 self.assertTrue(
                     countable_fx(fx_node_1), f"Expected true {t}: {fx_node_1}"
                 )
@@ -201,8 +179,8 @@ class TestUtils(TestCase):
                 )
                 self.assertNotEqual(count_flops_fx(fx_node_1), None)
                 self.assertNotEqual(count_flops_fx(fx_node_2), None)
-            for f, f2, args, kwargs in falses:
-                fx_node_1, fx_node_2 = create_fx_node(f, f2, args, kwargs)
+            for f, args, kwargs in falses:
+                fx_node_1, fx_node_2 = create_fx_node(f, args, kwargs)
                 self.assertFalse(
                     countable_fx(fx_node_1), f"Expected false {f}: {fx_node_1}"
                 )
@@ -210,14 +188,6 @@ class TestUtils(TestCase):
                     countable_fx(fx_node_2), f"Expected false {f}: {fx_node_2}"
                 )
 
-    @unittest.skipIf(not torch.cuda.is_available(), "skip if no device")
-    @dtypes(torch.float16, torch.bfloat16, torch.float32)
-    def test_get_device_tflops(self, dtype):
-        ret = get_device_tflops(dtype)
-        self.assertTrue(type(ret) is float)
-
-
-instantiate_device_type_tests(TestUtils, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()

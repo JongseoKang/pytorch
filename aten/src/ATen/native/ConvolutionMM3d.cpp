@@ -9,7 +9,6 @@
 #include <ATen/native/TransposeType.h>
 #include <ATen/native/Unfold3d.h>
 #include <c10/util/irange.h>
-#include <c10/util/safe_numerics.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -28,7 +27,7 @@ namespace at::native {
 
 namespace {
 
-Tensor compute_columns3d(
+static Tensor compute_columns3d(
     const Tensor& input_,
     IntArrayRef stride,
     IntArrayRef padding,
@@ -108,7 +107,7 @@ Tensor compute_columns3d(
   return columns;
 }
 
-inline void slow_conv3d_shape_check(
+static inline void slow_conv3d_shape_check(
     const Tensor& input,
     const Tensor& grad_output,
     const Tensor& weight,
@@ -175,23 +174,6 @@ inline void slow_conv3d_shape_check(
   const int64_t input_height = input.size(dim_height);
   const int64_t input_width = input.size(dim_width);
 
-  constexpr int64_t MAX_SAFE_PAD = (1LL << 61);
-
-  TORCH_CHECK_VALUE(
-    pad_height <= MAX_SAFE_PAD,
-    "Padding height too large: pad_height=",
-    pad_height);
-
-  TORCH_CHECK_VALUE(
-    pad_width <= MAX_SAFE_PAD,
-    "Padding width too large: pad_width=",
-    pad_width);
-
-  TORCH_CHECK_VALUE(
-    pad_depth <= MAX_SAFE_PAD,
-    "Padding depth too large: pad_depth=",
-    pad_depth);
-
   const int64_t exact_input_depth = input_depth + 2 * pad_depth;
   const int64_t exact_input_height = input_height + 2 * pad_height;
   const int64_t exact_input_width = input_width + 2 * pad_width;
@@ -239,14 +221,6 @@ inline void slow_conv3d_shape_check(
       output_width,
       "). Output size is too small");
 
-  uint64_t kernel_product;
-  TORCH_CHECK(
-    !c10::mul_overflows(kernel_height, kernel_width, &kernel_product),
-    "Kernel height x width product is too large: kernel_height=",
-    kernel_height,
-    ", kernel_width=",
-    kernel_width);
-
   if (weight.defined()) {
     int64_t n_input_plane = weight.size(1);
     if (weight.dim() == 2) {
@@ -273,7 +247,7 @@ inline void slow_conv3d_shape_check(
   }
 }
 
-Tensor view_weight_2d(const Tensor& weight_) {
+static Tensor view_weight_2d(const Tensor& weight_) {
   Tensor weight = weight_.contiguous();
   if (weight.dim() == 5) {
     const int64_t s1 = weight.size(0);
@@ -286,7 +260,7 @@ Tensor view_weight_2d(const Tensor& weight_) {
 }
 
 template <typename scalar_t>
-void slow_conv3d_update_output_frame(
+static void slow_conv3d_update_output_frame(
     TensorAccessor<const scalar_t, 4> input,
     TensorAccessor<scalar_t, 4> output,
     TensorAccessor<const scalar_t, 2> weight,
@@ -515,7 +489,7 @@ void slow_conv3d_backward_weight_frame(
       grad_weight.data(), ldc, grad_weight.stride(0) * n);
 }
 
-void slow_conv3d_backward_parameters_out_cpu_template(
+static void slow_conv3d_backward_parameters_out_cpu_template(
     Tensor& grad_weight,
     const Tensor& input,
     const Tensor& grad_output,

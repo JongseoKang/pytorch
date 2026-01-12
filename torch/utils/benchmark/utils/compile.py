@@ -1,6 +1,5 @@
 # mypy: allow-untyped-defs
-from typing import Any, cast
-from collections.abc import Callable
+from typing import Any, Callable, cast, Optional, Union
 
 import torch
 import torch._dynamo
@@ -15,7 +14,6 @@ _warned_tensor_cores = False
 _default_float_32_precision = torch.get_float32_matmul_precision()
 
 try:
-
     from tabulate import tabulate
 
     HAS_TABULATE = True
@@ -25,7 +23,7 @@ except ModuleNotFoundError:
     print("tabulate is not installed, please pip install tabulate to use this utility")
 
 if HAS_TABULATE:
-    def _enable_tensor_cores() -> None:
+    def _enable_tensor_cores():
         global _warned_tensor_cores
 
         if torch.cuda.is_available():
@@ -36,15 +34,15 @@ if HAS_TABULATE:
                     print("we will enable it automatically by setting `torch.set_float32_matmul_precision('high')`")
                     _warned_tensor_cores = True
 
-    def _disable_tensor_cores() -> None:
+    def _disable_tensor_cores():
         torch.set_float32_matmul_precision(_default_float_32_precision)
 
     def bench_loop(
-        model: torch.nn.Module | Callable,
-        sample_input: torch.Tensor | Any,
+        model: Union[torch.nn.Module, Callable],
+        sample_input: Union[torch.Tensor, Any],
         num_iters: int = 5,
-        optimizer: torch.optim.Optimizer | None = None,
-        loss_fn: Callable | None = None,
+        optimizer: Optional[torch.optim.Optimizer] = None,
+        loss_fn: Optional[Callable] = None,
     ):
         # Define the statement and setup for the benchmark
         if optimizer and loss_fn:
@@ -74,13 +72,13 @@ if HAS_TABULATE:
         return round(avg_time, 2)
 
     def benchmark_compile(
-        model: torch.nn.Module | Callable,
-        sample_input: torch.Tensor | Any,
+        model: Union[torch.nn.Module, Callable],
+        sample_input: Union[torch.Tensor, Any],
         num_iters: int = 5,
-        backend: str | None = None,
-        mode: str | None = "default",
-        optimizer: torch.optim.Optimizer | None = None,
-        loss_fn : torch.nn.Module | Callable | None = None,
+        backend: Optional[str] = None,
+        mode: Optional[str] = "default",
+        optimizer: Optional[torch.optim.Optimizer] = None,
+        loss_fn : Union[torch.nn.Module, Callable, None] = None,
     ):
         """
         Use this utility to benchmark torch.compile
@@ -119,17 +117,17 @@ if HAS_TABULATE:
 
 
     def bench_all(
-        model : torch.nn.Module | Callable,
-        sample_input: torch.Tensor | Any,
+        model : Union[torch.nn.Module, Callable],
+        sample_input: Union[torch.Tensor, Any],
         num_iters : int = 5,
-        optimizer: torch.optim.Optimizer | None = None,
-        loss_fn : torch.nn.Module | Callable | None = None,
+        optimizer: Optional[torch.optim.Optimizer] = None,
+        loss_fn : Union[torch.nn.Module, Callable, None] = None,
     ):
         """
         This is a simple utility that can be used to benchmark torch.compile
         In particular it ensures that your GPU is setup to use tensor cores if it supports its
         It also tries out all the main backends and prints a table of results so you can easily compare them all
-        Many of the backendds have their own optional dependencies so please pip install them separately
+        Many of the backendds have their own optional dependencies so please pip install them seperately
 
         You will get one table for inference and another for training
         If you'd like to leverage this utility for training make sure to pass in a torch.optim.Optimizer
@@ -155,7 +153,7 @@ if HAS_TABULATE:
         for backend in torch._dynamo.list_backends():
 
             if backend == "inductor":
-                mode_options = cast(list[str | None], list(torch._inductor.list_mode_options().keys())) + [None]
+                mode_options = cast(list[Optional[str]], list(torch._inductor.list_mode_options().keys())) + [None]
                 for mode in mode_options:
                     if mode == "default":
                         continue
@@ -170,7 +168,6 @@ if HAS_TABULATE:
                             _disable_tensor_cores()
                             table.append([
                                 ("Training" if optimizer else "Inference"),
-                                # pyrefly: ignore [redundant-condition]
                                 backend if backend else "-",
                                 mode if mode is not None else "-",
                                 f"{compilation_time} ms " if compilation_time else "-",
@@ -191,5 +188,4 @@ if HAS_TABULATE:
                     ])
 
 
-        # pyrefly: ignore [not-callable]
         return tabulate(table, headers=field_names, tablefmt="github")

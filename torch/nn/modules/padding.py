@@ -84,14 +84,13 @@ class CircularPad1d(_CircularPadNd):
                  [5., 6., 7., 4., 5., 6., 7., 4.]]])
     """
 
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int]
 
     def __init__(self, padding: _size_2_t) -> None:
         super().__init__()
         self.padding = _pair(padding)
 
-    def _check_input_dim(self, input) -> None:
+    def _check_input_dim(self, input):
         if input.dim() != 2 and input.dim() != 3:
             raise ValueError(f"expected 2D or 3D input (got {input.dim()}D input)")
 
@@ -145,14 +144,13 @@ class CircularPad2d(_CircularPadNd):
                   [8., 6., 7., 8., 6.]]]])
     """
 
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int, int, int]
 
     def __init__(self, padding: _size_4_t) -> None:
         super().__init__()
         self.padding = _quadruple(padding)
 
-    def _check_input_dim(self, input) -> None:
+    def _check_input_dim(self, input):
         if input.dim() != 3 and input.dim() != 4:
             raise ValueError(f"expected 3D or 4D input (got {input.dim()}D input)")
 
@@ -196,14 +194,13 @@ class CircularPad3d(_CircularPadNd):
         >>> output = m(input)
     """
 
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int, int, int, int, int]
 
     def __init__(self, padding: _size_6_t) -> None:
         super().__init__()
         self.padding = _ntuple(6)(padding)
 
-    def _check_input_dim(self, input) -> None:
+    def _check_input_dim(self, input):
         if input.dim() != 4 and input.dim() != 5:
             raise ValueError(f"expected 4D or 5D input (got {input.dim()}D input)")
 
@@ -268,10 +265,9 @@ class ConstantPad1d(_ConstantPadNd):
                  [ 3.5000,  3.5000,  3.5000, -3.6372,  0.1182, -1.8652,  3.5000]]])
     """
 
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int]
 
-    def __init__(self, padding: _size_2_t, value: float) -> None:
+    def __init__(self, padding: _size_2_t, value: float):
         super().__init__(value)
         self.padding = _pair(padding)
 
@@ -320,7 +316,6 @@ class ConstantPad2d(_ConstantPadNd):
     """
 
     __constants__ = ["padding", "value"]
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int, int, int]
 
     def __init__(self, padding: _size_4_t, value: float) -> None:
@@ -361,7 +356,6 @@ class ConstantPad3d(_ConstantPadNd):
         >>> output = m(input)
     """
 
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int, int, int, int, int]
 
     def __init__(self, padding: _size_6_t, value: float) -> None:
@@ -415,7 +409,6 @@ class ReflectionPad1d(_ReflectionPadNd):
                  [7., 6., 5., 4., 5., 6., 7., 6.]]])
     """
 
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int]
 
     def __init__(self, padding: _size_2_t) -> None:
@@ -469,7 +462,6 @@ class ReflectionPad2d(_ReflectionPadNd):
                   [7., 6., 7., 8., 7.]]]])
     """
 
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int, int, int]
 
     def __init__(self, padding: _size_4_t) -> None:
@@ -525,7 +517,6 @@ class ReflectionPad3d(_ReflectionPadNd):
                    [1., 0., 1., 0.]]]]])
     """
 
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int, int, int, int, int]
 
     def __init__(self, padding: _size_6_t) -> None:
@@ -579,7 +570,6 @@ class ReplicationPad1d(_ReplicationPadNd):
                  [4., 4., 4., 4., 5., 6., 7., 7.]]])
     """
 
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int]
 
     def __init__(self, padding: _size_2_t) -> None:
@@ -633,7 +623,6 @@ class ReplicationPad2d(_ReplicationPadNd):
                   [6., 6., 7., 8., 8.]]]])
     """
 
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int, int, int]
 
     def __init__(self, padding: _size_4_t) -> None:
@@ -676,7 +665,6 @@ class ReplicationPad3d(_ReplicationPadNd):
         >>> output = m(input)
     """
 
-    # pyrefly: ignore [bad-override]
     padding: tuple[int, int, int, int, int, int]
 
     def __init__(self, padding: _size_6_t) -> None:
@@ -734,9 +722,6 @@ class ZeroPad1d(ConstantPad1d):
         super().__init__(padding, 0.0)
 
     def extra_repr(self) -> str:
-        """
-        Return the extra representation of the module.
-        """
         return f"{self.padding}"
 
 
@@ -791,9 +776,6 @@ class ZeroPad2d(ConstantPad2d):
         super().__init__(padding, 0.0)
 
     def extra_repr(self) -> str:
-        """
-        Return the extra representation of the module.
-        """
         return f"{self.padding}"
 
 
@@ -836,7 +818,4 @@ class ZeroPad3d(ConstantPad3d):
         super().__init__(padding, 0.0)
 
     def extra_repr(self) -> str:
-        """
-        Return the extra representation of the module.
-        """
         return f"{self.padding}"

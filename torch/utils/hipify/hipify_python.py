@@ -35,6 +35,7 @@ from . import constants
 from .cuda_to_hip_mappings import CUDA_TO_HIP_MAPPINGS
 from .cuda_to_hip_mappings import MATH_TRANSPILATIONS
 
+from typing import Optional
 from collections.abc import Iterator
 from collections.abc import Mapping, Iterable
 from enum import Enum
@@ -46,12 +47,12 @@ class CurrentState(Enum):
     DONE = 2
 
 class HipifyResult:
-    def __init__(self, current_state, hipified_path) -> None:
+    def __init__(self, current_state, hipified_path):
         self.current_state = current_state
         self.hipified_path = hipified_path
         self.status = ""
 
-    def __str__(self) -> str:
+    def __str__(self):
         return (f"HipifyResult:: current_state: {self.current_state}, hipified_path : {self.hipified_path}, status: {self.status}")
 
 HipifyFinalResult = dict[str, HipifyResult]
@@ -74,11 +75,11 @@ __all__ = ['InputError', 'openf', 'bcolors', 'GeneratedFileCleaner', 'match_exte
 class InputError(Exception):
     # Exception raised for errors in the input.
 
-    def __init__(self, message) -> None:
+    def __init__(self, message):
         super().__init__(message)
         self.message = message
 
-    def __str__(self) -> str:
+    def __str__(self):
         return f"Input error: {self.message}"
 
 
@@ -108,7 +109,7 @@ class bcolors:
 # keep them (e.g. in the CI), this can be used to remove files.
 class GeneratedFileCleaner:
     """Context Manager to clean up generated files"""
-    def __init__(self, keep_intermediates=False) -> None:
+    def __init__(self, keep_intermediates=False):
         self.keep_intermediates = keep_intermediates
         self.files_to_clean = set()
         self.dirs_to_clean = []
@@ -119,10 +120,9 @@ class GeneratedFileCleaner:
     def open(self, fn, *args, **kwargs):
         if not os.path.exists(fn):
             self.files_to_clean.add(os.path.abspath(fn))
-        # pyrefly: ignore [not-iterable]
         return open(fn, *args, **kwargs)
 
-    def makedirs(self, dn, exist_ok=False) -> None:
+    def makedirs(self, dn, exist_ok=False):
         parent, n = os.path.split(dn)
         if not n:
             parent, n = os.path.split(parent)
@@ -221,7 +221,7 @@ def preprocess_file_and_save_result(
     HIPIFY_FINAL_RESULT[fin_path] = result
 
 
-def compute_stats(stats) -> None:
+def compute_stats(stats):
     unsupported_calls = {cuda_call for (cuda_call, _filepath) in stats["unsupported_calls"]}
 
     # Print the number of unsupported calls
@@ -465,7 +465,7 @@ def find_closure_group(input_string, start, group):
 
 
 def find_bracket_group(input_string, start):
-    """Finds the first balanced parentheses."""
+    """Finds the first balanced parantheses."""
     return find_closure_group(input_string, start, group=["{", "}"])
 
 
@@ -548,8 +548,7 @@ def get_hip_file_path(rel_filepath, is_pytorch_extension=False):
     """
     # At the moment, some PyTorch source files are HIPified in place.  The predicate
     # is_out_of_place tells us if this is the case or not.
-    if os.path.isabs(rel_filepath):
-        raise AssertionError("rel_filepath must be a relative path")
+    assert not os.path.isabs(rel_filepath)
     if not is_pytorch_extension and not is_out_of_place(rel_filepath):
         return rel_filepath
 
@@ -615,9 +614,8 @@ def get_hip_file_path(rel_filepath, is_pytorch_extension=False):
     return os.path.join(dirpath, root + ext)
 
 
-def is_out_of_place(rel_filepath) -> bool:
-    if os.path.isabs(rel_filepath):
-        raise AssertionError("rel_filepath must be a relative path")
+def is_out_of_place(rel_filepath):
+    assert not os.path.isabs(rel_filepath)
     if rel_filepath.startswith("torch/"):
         return False
     if rel_filepath.startswith("third_party/nvfuser/"):
@@ -628,9 +626,8 @@ def is_out_of_place(rel_filepath) -> bool:
 
 
 # Keep this synchronized with includes/ignores in build_amd.py
-def is_pytorch_file(rel_filepath) -> bool:
-    if os.path.isabs(rel_filepath):
-        raise AssertionError("rel_filepath must be a relative path")
+def is_pytorch_file(rel_filepath):
+    assert not os.path.isabs(rel_filepath)
     if rel_filepath.startswith("aten/"):
         if rel_filepath.startswith("aten/src/ATen/core/"):
             return False
@@ -638,8 +635,6 @@ def is_pytorch_file(rel_filepath) -> bool:
     if rel_filepath.startswith("torch/"):
         return True
     if rel_filepath.startswith("third_party/nvfuser/"):
-        return True
-    if rel_filepath.startswith("third_party/fbgemm/"):
         return True
     if rel_filepath.startswith("tools/autograd/templates/"):
         return True
@@ -652,7 +647,7 @@ def is_cusparse_file(rel_filepath):
     return False
 
 
-def is_special_file(rel_filepath) -> bool:
+def is_special_file(rel_filepath):
     if is_pytorch_file(rel_filepath):
         if "sparse" in rel_filepath.lower():
             return True
@@ -663,13 +658,11 @@ def is_special_file(rel_filepath) -> bool:
     return False
 
 def is_caffe2_gpu_file(rel_filepath):
-    if os.path.isabs(rel_filepath):
-        raise AssertionError("rel_filepath must be a relative path")
+    assert not os.path.isabs(rel_filepath)
     if rel_filepath.startswith("c10/cuda"):
         return True
     filename = os.path.basename(rel_filepath)
     _, ext = os.path.splitext(filename)
-    # pyrefly: ignore [unsupported-operation]
     return ('gpu' in filename or ext in ['.cu', '.cuh']) and ('cudnn' not in filename)
 
 class TrieNode:
@@ -677,20 +670,20 @@ class TrieNode:
        A special char '' represents end of word
     """
 
-    def __init__(self) -> None:
+    def __init__(self):
         self.children = {}
 
 class Trie:
     """Creates a Trie out of a list of words. The trie can be exported to a Regex pattern.
     The corresponding Regex should match much faster than a simple Regex union."""
 
-    def __init__(self) -> None:
+    def __init__(self):
         """Initialize the trie with an empty root node."""
         self.root = TrieNode()
         self._hash = hashlib.md5(usedforsecurity=False)
         self._digest = self._hash.digest()
 
-    def add(self, word) -> None:
+    def add(self, word):
         """Add a word to the Trie. """
         self._hash.update(word.encode())
         self._digest = self._hash.digest()
@@ -790,8 +783,7 @@ PYTORCH_MAP: dict[str, object] = {}
 PYTORCH_SPECIAL_MAP = {}
 
 for mapping in CUDA_TO_HIP_MAPPINGS:
-    if not isinstance(mapping, Mapping):
-        raise TypeError("Expected each mapping in CUDA_TO_HIP_MAPPINGS to be a Mapping")
+    assert isinstance(mapping, Mapping)
     for src, value in mapping.items():
         dst = value[0]
         meta_data = value[1:]
@@ -1010,7 +1002,7 @@ def preprocessor(
         hipify_result.current_state = CurrentState.DONE
         return hipify_result
 
-def file_specific_replacement(filepath, search_string, replace_string, strict=False) -> None:
+def file_specific_replacement(filepath, search_string, replace_string, strict=False):
     with openf(filepath, "r+") as f:
         contents = f.read()
         if strict:
@@ -1022,7 +1014,7 @@ def file_specific_replacement(filepath, search_string, replace_string, strict=Fa
         f.truncate()
 
 
-def file_add_header(filepath, header) -> None:
+def file_add_header(filepath, header):
     with openf(filepath, "r+") as f:
         contents = f.read()
         if header[0] != "<" and header[-1] != ">":
@@ -1088,7 +1080,7 @@ def extract_arguments(start, string):
     return arguments
 
 
-def str2bool(v : str) -> bool:
+def str2bool(v):
     """ArgumentParser doesn't support type=bool. Thus, this helper method will convert
     from possible string types to True / False."""
     if v.lower() in ('yes', 'true', 't', 'y', '1'):
@@ -1114,7 +1106,7 @@ def hipify(
     hip_clang_launch: bool = False,
     is_pytorch_extension: bool = False,
     hipify_extra_files_only: bool = False,
-    clean_ctx: GeneratedFileCleaner | None = None
+    clean_ctx: Optional[GeneratedFileCleaner] = None
 ) -> HipifyFinalResult:
     if project_directory == "":
         project_directory = os.getcwd()
@@ -1145,7 +1137,6 @@ def hipify(
                                         out_of_place_only=out_of_place_only,
                                         is_pytorch_extension=is_pytorch_extension))
     all_files_set = set(all_files)
-    # pyrefly: ignore [bad-assignment]
     for f in extra_files:
         if not os.path.isabs(f):
             f = os.path.join(output_directory, f)

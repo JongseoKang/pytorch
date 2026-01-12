@@ -4,9 +4,9 @@ import functools
 import inspect
 import os
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from io import IOBase
-from typing import Any, NoReturn
+from typing import Any, Callable, Optional, Union
 
 from torch.utils._import_utils import dill_available
 
@@ -25,7 +25,7 @@ __all__ = [
 DILL_AVAILABLE = dill_available()
 
 
-def validate_input_col(fn: Callable, input_col: int | tuple | list | None) -> None:
+def validate_input_col(fn: Callable, input_col: Optional[Union[int, tuple, list]]):
     """
     Check that function used in a callable datapipe works with the input column.
 
@@ -131,7 +131,7 @@ def _is_local_fn(fn):
     return False
 
 
-def _check_unpickable_fn(fn: Callable) -> None:
+def _check_unpickable_fn(fn: Callable):
     """
     Check function is pickable or not.
 
@@ -149,8 +149,7 @@ def _check_unpickable_fn(fn: Callable) -> None:
     if _is_local_fn(fn) and not dill_available():
         warnings.warn(
             "Local function is not supported by pickle, please use "
-            "regular python function or functools.partial instead.",
-            stacklevel=2,
+            "regular python function or functools.partial instead."
         )
         return
 
@@ -158,13 +157,12 @@ def _check_unpickable_fn(fn: Callable) -> None:
     if hasattr(fn, "__name__") and fn.__name__ == "<lambda>" and not dill_available():
         warnings.warn(
             "Lambda function is not supported by pickle, please use "
-            "regular python function or functools.partial instead.",
-            stacklevel=2,
+            "regular python function or functools.partial instead."
         )
         return
 
 
-def match_masks(name: str, masks: str | list[str]) -> bool:
+def match_masks(name: str, masks: Union[str, list[str]]) -> bool:
     # empty mask matches any input name
     if not masks:
         return True
@@ -180,14 +178,14 @@ def match_masks(name: str, masks: str | list[str]) -> bool:
 
 def get_file_pathnames_from_root(
     root: str,
-    masks: str | list[str],
+    masks: Union[str, list[str]],
     recursive: bool = False,
     abspath: bool = False,
     non_deterministic: bool = False,
 ) -> Iterable[str]:
     # print out an error message and raise the error out
-    def onerror(err: OSError) -> NoReturn:
-        warnings.warn(err.filename + " : " + err.strerror, stacklevel=2)
+    def onerror(err: OSError):
+        warnings.warn(err.filename + " : " + err.strerror)
         raise err
 
     if os.path.isfile(root):
@@ -198,7 +196,6 @@ def get_file_pathnames_from_root(
         if match_masks(fname, masks):
             yield path
     else:
-        # pyrefly: ignore [bad-assignment]
         for path, dirs, files in os.walk(root, onerror=onerror):
             if abspath:
                 path = os.path.abspath(path)
@@ -217,7 +214,7 @@ def get_file_pathnames_from_root(
 
 
 def get_file_binaries_from_pathnames(
-    pathnames: Iterable, mode: str, encoding: str | None = None
+    pathnames: Iterable, mode: str, encoding: Optional[str] = None
 ):
     if not isinstance(pathnames, Iterable):
         pathnames = [
@@ -232,10 +229,10 @@ def get_file_binaries_from_pathnames(
             raise TypeError(
                 f"Expected string type for pathname, but got {type(pathname)}"
             )
-        yield pathname, StreamWrapper(open(pathname, mode, encoding=encoding))  # noqa:SIM115
+        yield pathname, StreamWrapper(open(pathname, mode, encoding=encoding))
 
 
-def validate_pathname_binary_tuple(data: tuple[str, IOBase]) -> None:
+def validate_pathname_binary_tuple(data: tuple[str, IOBase]):
     if not isinstance(data, tuple):
         raise TypeError(
             f"pathname binary data should be tuple type, but it is type {type(data)}"
@@ -313,7 +310,7 @@ def _deprecation_warning(
     if new_argument_name:
         msg = f"{msg}\nPlease use `{old_class_name}({new_argument_name}=)` instead."
 
-    warnings.warn(msg, FutureWarning, stacklevel=2)
+    warnings.warn(msg, FutureWarning)
 
 
 class StreamWrapper:
@@ -326,7 +323,7 @@ class StreamWrapper:
     session_streams: dict[Any, int] = {}
     debug_unclosed_streams: bool = False
 
-    def __init__(self, file_obj, parent_stream=None, name=None) -> None:
+    def __init__(self, file_obj, parent_stream=None, name=None):
         self.file_obj = file_obj
         self.child_counter = 0
         self.parent_stream = parent_stream
@@ -344,7 +341,7 @@ class StreamWrapper:
             StreamWrapper.session_streams[self] = 1
 
     @classmethod
-    def close_streams(cls, v, depth=0) -> None:
+    def close_streams(cls, v, depth=0):
         """Traverse structure and attempts to close all found StreamWrappers on best effort basis."""
         if depth > 10:
             return
@@ -363,7 +360,7 @@ class StreamWrapper:
         file_obj = self.__dict__["file_obj"]
         return getattr(file_obj, name)
 
-    def close(self, *args, **kwargs) -> None:
+    def close(self, *args, **kwargs):
         if self.closed:
             return
         if StreamWrapper.debug_unclosed_streams:
@@ -381,7 +378,7 @@ class StreamWrapper:
             pass
         self.closed = True
 
-    def autoclose(self) -> None:
+    def autoclose(self):
         """Automatically close stream when all child streams are closed or if there are none."""
         self.close_on_last_child = True
         if self.child_counter == 0:
@@ -392,7 +389,7 @@ class StreamWrapper:
         attrs += dir(self.file_obj)
         return list(set(attrs))
 
-    def __del__(self) -> None:
+    def __del__(self):
         if not self.closed:
             self.close()
 
@@ -402,7 +399,7 @@ class StreamWrapper:
     def __next__(self):
         return next(self.file_obj)
 
-    def __repr__(self) -> str:
+    def __repr__(self):
         if self.name is None:
             return f"StreamWrapper<{self.file_obj!r}>"
         else:

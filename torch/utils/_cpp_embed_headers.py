@@ -1,9 +1,10 @@
 from collections.abc import Sequence
 from pathlib import Path
 from re import match as _match
+from typing import Optional, Union
 
 
-def read_file(fname: Path | str) -> list[str]:
+def read_file(fname: Union[Path, str]) -> list[str]:
     with open(fname, encoding="utf-8") as f:
         return f.readlines()
 
@@ -35,7 +36,7 @@ def _embed_headers(
 
 
 def embed_headers(
-    fname: str, include_dirs: Sequence[str] | Sequence[Path] | str | None = None
+    fname: str, include_dirs: Optional[Union[Sequence[str], Sequence[Path], str]] = None
 ) -> str:
     if include_dirs is None:
         base_dir = Path(__file__).parent.parent.parent
@@ -52,6 +53,6 @@ if __name__ == "__main__":
     import sys
 
     if len(sys.argv) < 2:
-        print(f"Usage:\n {sys.argv[0]} filename")
+        print("Usage:\n {sys.argv[0]} filename")
         sys.exit(1)
     print(embed_headers(sys.argv[1]))

@@ -4,24 +4,21 @@ import inspect
 import logging
 import sys
 from collections import defaultdict
-from collections.abc import Callable
 from enum import auto, Enum
-from typing import Any, Optional, TYPE_CHECKING, Union
+from typing import Any, Callable, Optional, TYPE_CHECKING, Union
 
 import torch
 from torch.utils._pytree import (
     _get_node_type,
     BUILTIN_TYPES,
-    KeyPath,
     keystr,
+    LeafSpec,
     MappingKey,
     SequenceKey,
     SUPPORTED_NODES,
-    tree_iter,
+    tree_flatten,
     tree_map,
     tree_map_with_path,
-    tree_structure,
-    TreeSpec,
 )
 
 from .exported_program import ExportedProgram
@@ -60,15 +57,6 @@ class _DimHintType(Enum):
 
 @dataclasses.dataclass
 class _DimHint:
-    """
-    Internal class for dynamic shape hints.
-    - min and max are optional.
-    - _factory is for UX only, below example:
-        auto_hint = _DimHint.AUTO()  # _factory=True
-        bounded_hint = auto_hint(min=10, max=100)  # Returns new instance with _factory=False
-        bounded_hint(min=5, max=50)  # Will fail, non-factory instance cannot be called
-    """
-
     type: _DimHintType
     min: Optional[int] = None
     max: Optional[int] = None
@@ -94,30 +82,18 @@ class _DimHint:
         assert min is None or max is None or min <= max, "min must be <= max"
         return _DimHint(self.type, min=min, max=max, _factory=False)
 
-    def __repr__(self):
-        parts = [self.type.name]
-        if self.min is not None:
-            parts.append(f"min={self.min}")
-        if self.max is not None:
-            parts.append(f"max={self.max}")
-        return f"DimHint({', '.join(parts)})"
-
 
 class Dim:
     """
-    The ``Dim`` class allows users to specify dynamism in their exported
-    programs. By marking a dimension with a ``Dim``, the compiler associates the
-    dimension with a symbolic integer containing a dynamic range.
+    The `Dim` class allows users to specify dynamism in their exported programs. By marking a dimension with a `Dim`,
+    the compiler associates the dimension with a symbolic integer containing a dynamic range.
 
-    The API can be used in 2 ways: Dim hints (i.e. automatic dynamic shapes:
-    ``Dim.AUTO``, ``Dim.DYNAMIC``, ``Dim.STATIC``), or named Dims (i.e.
-    ``Dim("name", min=1, max=2)``).
+    The API can be used in 2 ways: Dim hints (i.e. automatic dynamic shapes: `Dim.AUTO`, `Dim.DYNAMIC`, `Dim.STATIC`),
+    or named Dims (i.e. `Dim("name", min=1, max=2)`).
 
-    Dim hints provide the lowest barrier to exportability, with the user only
-    needing to specify if a dimension if dynamic, static, or left for the
-    compiler to decide (``Dim.AUTO``). The export process will automatically
-    infer the remaining constraints on min/max ranges and relationships between
-    dimensions.
+    Dim hints provide the lowest barrier to exportability, with the user only needing to specify if a dimension
+    if dynamic, static, or left for the compiler to decide (`Dim.AUTO`). The export process will automatically
+    infer the remaining constraints on min/max ranges and relationships between dimensions.
 
     Example::
 
@@ -136,19 +112,19 @@ class Dim:
         }
         ep = torch.export(Foo(), (x, y), dynamic_shapes=dynamic_shapes)
 
-    Here, export would raise an exception if we replaced all uses of ``Dim.AUTO`` with ``Dim.DYNAMIC``,
-    as ``x.shape[0]`` is constrained to be static by the model.
+    Here, export would raise an exception if we replaced all uses of `Dim.AUTO` with `Dim.DYNAMIC`,
+    as x.shape[0] is constrained to be static by the model.
 
     More complex relations between dimensions may also be codegened as runtime assertion nodes by the compiler,
-    e.g. ``(x.shape[0] + y.shape[1]) % 4 == 0``, to be raised if runtime inputs do not satisfy such constraints.
+    e.g. (x.shape[0] + y.shape[1]) % 4 == 0, to be raised if runtime inputs do not satisfy such constraints.
 
-    You may also specify min-max bounds for Dim hints, e.g. ``Dim.AUTO(min=16, max=32)``, ``Dim.DYNAMIC(max=64)``,
+    You may also specify min-max bounds for Dim hints, e.g. `Dim.AUTO(min=16, max=32)`, `Dim.DYNAMIC(max=64)`,
     with the compiler inferring the remaining constraints within the ranges. An exception will be raised if
     the valid range is entirely outside the user-specified range.
 
     Named Dims provide a stricter way of specifying dynamism, where exceptions are raised if the compiler
     infers constraints that do not match the user specification. For example, exporting the previous
-    model, the user would need the following ``dynamic_shapes`` argument::
+    model, the user would need the following `dynamic_shapes` argument::
 
         s0 = Dim("s0")
         s1 = Dim("s1", min=16)
@@ -158,9 +134,8 @@ class Dim:
         }
         ep = torch.export(Foo(), (x, y), dynamic_shapes=dynamic_shapes)
 
-    Named Dims also allow specification of relationships between dimensions, up
-    to univariate linear relations.  For example, the following indicates one
-    dimension is a multiple of another plus 4::
+    Named Dims also allow specification of relationships between dimensions, up to univariate linear relations.
+    For example, the following indicates one dimension is a multiple of another plus 4::
 
         s0 = Dim("s0")
         s1 = 3 * s0 + 4
@@ -657,71 +632,70 @@ def _tree_map_with_path(
                     case_name="dynamic_shapes_validation",
                 )
 
-            def _compare(
-                treespec: TreeSpec, other_treespec: TreeSpec, path: KeyPath
-            ) -> None:
+            def _compare(tree, dynamic_shapes, path):
                 # raise an error at the point where tree and dynamic_shapes differ,
                 # including the path to that point and the reason for the difference
                 rendered_path = keystr(path)
-                if treespec.is_leaf():
+                if isinstance(tree, LeafSpec):
                     return
-                if other_treespec.is_leaf():
+                if isinstance(dynamic_shapes, LeafSpec):
                     raise_mismatch_error(
-                        f"`{tree_name}{rendered_path}` is a {treespec.type}, "
+                        f"`{tree_name}{rendered_path}` is a {tree.type}, "
                         f"but `dynamic_shapes{rendered_path}` is not"
                     )
-                if treespec.type != other_treespec.type:
+                if tree.type != dynamic_shapes.type:
                     raise_mismatch_error(
-                        f"`{tree_name}{rendered_path}` is a {treespec.type}, "
-                        f"but `dynamic_shapes{rendered_path}` is a {other_treespec.type}"
+                        f"`{tree_name}{rendered_path}` is a {tree.type}, "
+                        f"but `dynamic_shapes{rendered_path}` is a {dynamic_shapes.type}"
                     )
-                if treespec.num_children != other_treespec.num_children:
+                if len(tree.children_specs) != len(dynamic_shapes.children_specs):
                     raise_mismatch_error(
-                        f"`{tree_name}{rendered_path}` has {treespec.num_children} elements, "
-                        f"but `dynamic_shapes{rendered_path}` has {other_treespec.num_children} elements"
+                        f"`{tree_name}{rendered_path}` has {len(tree.children_specs)} elements, "
+                        f"but `dynamic_shapes{rendered_path}` has {len(dynamic_shapes.children_specs)} elements"
                     )
-                if treespec.type is dict:
+                if tree.type is dict:
                     # context, children could be out of order
-                    if set(treespec.context) != set(other_treespec.context):
+                    if sorted(tree.context) != sorted(dynamic_shapes.context):
                         raise_mismatch_error(
-                            f"`{tree_name}{rendered_path}` has keys {treespec.context}, "
-                            f"but `dynamic_shapes{rendered_path}` has keys {other_treespec.context}"
+                            f"`{tree_name}{rendered_path}` has keys {tree.context}, "
+                            f"but `dynamic_shapes{rendered_path}` has keys {dynamic_shapes.context}"
                         )
                     _remap = dict(
-                        zip(other_treespec.context, other_treespec.children())
+                        zip(dynamic_shapes.context, dynamic_shapes.children_specs)
                     )
-                    other_children = [_remap[k] for k in treespec.context]
+                    dynamic_shapes_children_specs = [_remap[k] for k in tree.context]
                 else:
-                    other_children = other_treespec.children()
-                for i, (child, other_child) in enumerate(
-                    zip(treespec.children(), other_children)
+                    dynamic_shapes_children_specs = dynamic_shapes.children_specs
+                for i, (tree_, dynamic_shapes_) in enumerate(
+                    zip(tree.children_specs, dynamic_shapes_children_specs)
                 ):
                     _compare(
-                        child,
-                        other_child,
-                        path + (_key(treespec.type, treespec.context, i),),
+                        tree_,
+                        dynamic_shapes_,
+                        path + [_key(tree.type, tree.context, i)],
                     )
 
-            treespec = tree_structure(tree, is_leaf=is_leaf)
+            _, tree_spec = tree_flatten(tree, is_leaf=is_leaf)
             for other_tree in dynamic_shapes:
-                other_treespec = tree_structure(other_tree, is_leaf)
-                _compare(treespec, other_treespec, ())
+                _, other_tree_spec = tree_flatten(other_tree, is_leaf)
+                _compare(tree_spec, other_tree_spec, [])
         raise
 
 
-def _combine_args(f, args, kwargs) -> dict[str, Any]:
+def _combine_args(f, args, kwargs, _is_torch_jit_trace=False) -> dict[str, Any]:
     # combine args and kwargs following the signature of f, as it happens
     # in the body of f when called with *args, **kwargs
     if isinstance(f, ExportedProgram):
         f = f.module()
-
-    signature = (
-        inspect.signature(f.forward)
-        if isinstance(f, torch.nn.Module)
-        else inspect.signature(f)
-    )
-    kwargs = kwargs if kwargs is not None else {}
-    return signature.bind(*args, **kwargs).arguments
+    if not _is_torch_jit_trace:
+        signature = (
+            inspect.signature(f.forward)
+            if isinstance(f, torch.nn.Module)
+            else inspect.signature(f)
+        )
+        kwargs = kwargs if kwargs is not None else {}
+        return signature.bind(*args, **kwargs).arguments
+    return args
 
 
 class ShapesCollection:
@@ -876,7 +850,7 @@ class AdditionalInputs:
         ]
 
         def _mark_dynamism(v, *other_vs):
-            if not all(type(v) is type(other) for other in other_vs):
+            if not all(type(v) == type(other) for other in other_vs):
                 raise ValueError(
                     "The following inputs were found to have differing types, "
                     f"so they cannot be marked as dynamic: {(v,) + other_vs}."
@@ -909,7 +883,7 @@ class AdditionalInputs:
 
         epm = ep.module()
         for args, kwargs in self._examples:
-            torch.export._unlift._check_input_constraints_for_module(
+            torch.export._unlift._check_input_constraints_pre_hook(
                 epm, args, kwargs or {}
             )
 
@@ -967,7 +941,7 @@ def _check_dynamic_shapes(
                         f"Unexpected dimension mapped to index {i} in input tensor shape {shape} "
                         f"specified at `dynamic_shapes{keystr(path)}` "
                         f"(expected None, an int, a Dim, Dim.AUTO, Dim.STATIC, or Dim.DYNAMIC, "
-                        f" but got {dim!r} instead)",
+                        f" but got {dim} instead)",
                         case_name="dynamic_shapes_validation",
                     )
         elif isinstance(shape, (tuple, list)):
@@ -990,7 +964,7 @@ def _check_dynamic_shapes(
                         f"Unexpected dimension #{i} in input tensor shape {shape} "
                         f"specified at `dynamic_shapes{keystr(path)}` "
                         f"(expected None, an int, a Dim, Dim.AUTO, Dim.STATIC, or Dim.DYNAMIC, "
-                        f"but got {dim!r} instead)",
+                        f"but got {dim} instead)",
                         case_name="dynamic_shapes_validation",
                     )
         elif shape is not None:
@@ -1235,7 +1209,10 @@ def _get_dim_name_mapping(
     dynamic_shapes: Union[dict[str, Any], tuple[Any], list[Any], None],
 ):
     name_to_dim = {}
-    for dim in tree_iter(dynamic_shapes, is_leaf=lambda x: isinstance(x, Dim)):
+    for dim in tree_flatten(
+        dynamic_shapes,
+        is_leaf=lambda x: isinstance(x, Dim),
+    )[0]:
         if dim is None:
             # NOTE: this must denote a non-Tensor or automatic at this point.
             continue
@@ -1333,7 +1310,7 @@ def refine_dynamic_shapes_from_suggested_fixes(
             roots.add(c.root.__name__)  # type: ignore[attr-defined]
 
     # check keys are existing dims or new roots
-    for k in shape_fixes:
+    for k, c in shape_fixes.items():
         assert k in name_to_dim or k in roots
 
     # cache so we don't produce multiple derived dim objects

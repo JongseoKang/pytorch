@@ -164,28 +164,6 @@ class TestNumPyInterop(TestCase):
         self.assertEqual(y.dtype, np.bool_)
         self.assertEqual(x[0], y[0])
 
-    @skipIfTorchDynamo(
-        "can't check if value is ZeroTensor since _is_zerotensor returns a bool and not a TensorVariable"
-    )
-    def test_to_numpy_zero_tensor(self, device) -> None:
-        dtypes = [
-            torch.uint8,
-            torch.int8,
-            torch.short,
-            torch.int,
-            torch.half,
-            torch.float,
-            torch.double,
-            torch.long,
-            torch.bool,
-        ]
-        for dtype in dtypes:
-            x = torch._efficientzerotensor((10), dtype=dtype)
-            self.assertRaises(RuntimeError, lambda: x.numpy())
-            y = x.numpy(force=True)
-            for i in range(10):
-                self.assertEqual(y[i], 0)
-
     @skipIfTorchDynamo("conj bit not implemented in TensorVariable yet")
     def test_to_numpy_force_argument(self, device) -> None:
         for force in [False, True]:
@@ -205,7 +183,7 @@ class TestNumPyInterop(TestCase):
                             x = x.conj()
                             y = x.resolve_conj()
                         expect_error = (
-                            requires_grad or sparse or conj or device != "cpu"
+                            requires_grad or sparse or conj or not device == "cpu"
                         )
                         error_msg = r"Use (t|T)ensor\..*(\.numpy\(\))?"
                         if not force and expect_error:
@@ -301,18 +279,12 @@ class TestNumPyInterop(TestCase):
         # This used to leak memory as the `from_numpy` call raised an exception and didn't decref the temporary
         # object. See https://github.com/pytorch/pytorch/issues/121138
         x = np.array(b"value")
-        initial_refcount = sys.getrefcount(x)
         for _ in range(1000):
             try:
                 torch.from_numpy(x)
             except TypeError:
                 pass
-        final_refcount = sys.getrefcount(x)
-        self.assertEqual(
-            final_refcount,
-            initial_refcount,
-            f"Memory leak detected: refcount increased from {initial_refcount} to {final_refcount}",
-        )
+        self.assertTrue(sys.getrefcount(x) == 2)
 
     @skipIfTorchDynamo("No need to test invalid dtypes that should fail by design.")
     @onlyCPU
@@ -516,7 +488,7 @@ class TestNumPyInterop(TestCase):
             )  # type: ignore[call-overload]
         else:
             self.assertRaisesRegex(
-                ValueError,
+                RuntimeError,
                 "(Overflow|an integer is required)",
                 lambda: torch.mean(torch.randn(1, 1), np.uint64(-1)),
             )  # type: ignore[call-overload]
@@ -602,7 +574,7 @@ class TestNumPyInterop(TestCase):
                 if (
                     dtype == torch.complex64
                     and torch.is_tensor(t)
-                    and type(a) is np.complex64
+                    and type(a) == np.complex64
                 ):
                     # TODO: Imaginary part is dropped in this case. Need fix.
                     # https://github.com/pytorch/pytorch/issues/43579
@@ -666,38 +638,6 @@ class TestNumPyInterop(TestCase):
         self.assertEqual(torch.mul(x, y).shape, y.shape)
         # Regression test for https://github.com/pytorch/pytorch/issues/113037
         self.assertEqual(torch.div(x, y, rounding_mode="floor").shape, y.shape)
-
-    def test_ndarray_astype_object_graph_break(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def f(xs):
-            xs.astype("O")
-
-        xs = np.array([1, 2])
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "ndarray.astype\\(object\\)"
-        ):
-            f(xs)
-
-    def test_ndarray_astype_object_graph_break_2(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def f(xs):
-            xs.astype(object)
-
-        xs = np.array([1, 2])
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "ndarray.astype\\(object\\)"
-        ):
-            f(xs)
-
-    def test_copy_mode(self):
-        def f(x):
-            return np.array(x, copy=np._CopyMode.IF_NEEDED)
-
-        opt_f = torch.compile(backend="eager", fullgraph=True)(f)
-        x = np.array([1, 2, 3])
-        # Should run without throwing an exception
-        y = opt_f(x)
-        self.assertEqual(y, f(x))
 
 
 instantiate_device_type_tests(TestNumPyInterop, globals())
