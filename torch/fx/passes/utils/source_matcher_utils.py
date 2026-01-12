@@ -1,8 +1,7 @@
 import logging
 import os
-from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from torch.fx._compatibility import compatibility
 from torch.fx.graph import Graph
@@ -113,7 +112,7 @@ def get_source_partitions(
                 # get_attr nodes won't be output nodes
                 continue
 
-            for user in node.users:
+            for user in node.users.keys():
                 if user not in nodes:
                     output_nodes.add(node)
 
@@ -157,7 +156,7 @@ def check_subgraphs_connected(
     """
 
     for node in reversed(subgraph1.nodes):
-        for user in node.users:
+        for user in node.users.keys():
             if user in subgraph2.nodes:
                 return True
     return False

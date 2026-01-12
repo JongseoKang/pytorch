@@ -5,7 +5,6 @@
 #include <torch/csrc/utils/python_strings.h>
 
 #include <ATen/PythonTorchFunctionTLS.h>
-#include <fmt/format.h>
 
 namespace torch {
 static PyObject* disabled_torch_function = nullptr;
@@ -220,9 +219,8 @@ PyObject* THPModule_disable_torch_function(PyObject* self, PyObject* a) {
   } else if (PyTuple_Check(args)) {
     py_args = py::reinterpret_borrow<py::tuple>(args);
   } else {
-    TORCH_CHECK_TYPE(
-        false,
-        fmt::format("expected List or Tuple (got {})", Py_TYPE(args)->tp_name));
+    throw torch::TypeError(
+        "expected List or Tuple (got %s)", Py_TYPE(args)->tp_name);
   }
 
   // These are all C-API calls so no exceptions will be raised
@@ -255,9 +253,8 @@ PyObject* THPModule_disable_torch_dispatch(PyObject* self, PyObject* a) {
   } else if (PyTuple_Check(args)) {
     py_args = py::reinterpret_borrow<py::tuple>(args);
   } else {
-    TORCH_CHECK_TYPE(
-        false,
-        fmt::format("expected List or Tuple (got {})", Py_TYPE(args)->tp_name));
+    throw torch::TypeError(
+        "expected List or Tuple (got %s)", Py_TYPE(args)->tp_name);
   }
 
   // This implementation is not completely correct.  The moral
@@ -348,7 +345,7 @@ inline static bool array_has_torch_function(
   return false;
 }
 
-PyObject* THPModule_has_torch_function(PyObject* /*unused*/, PyObject* arg) {
+PyObject* THPModule_has_torch_function(PyObject*, PyObject* arg) {
   bool result = false;
   if (PyTuple_CheckExact(arg) || PyList_CheckExact(arg)) {
     // Fast path:
@@ -372,9 +369,7 @@ PyObject* THPModule_has_torch_function(PyObject* /*unused*/, PyObject* arg) {
   Py_RETURN_FALSE;
 }
 
-PyObject* THPModule_has_torch_function_unary(
-    PyObject* /*unused*/,
-    PyObject* obj) {
+PyObject* THPModule_has_torch_function_unary(PyObject*, PyObject* obj) {
   // Special case `THPModule_has_torch_function` for the single arg case.
   if (torch::check_has_torch_function(obj)) {
     Py_RETURN_TRUE;
@@ -383,7 +378,7 @@ PyObject* THPModule_has_torch_function_unary(
 }
 
 PyObject* THPModule_has_torch_function_variadic(
-    PyObject* /*unused*/,
+    PyObject*,
     PyObject* const* args,
     Py_ssize_t nargs) {
   if (array_has_torch_function(args, nargs)) {

@@ -4,8 +4,8 @@
 
 namespace torch::nativert {
 
-void selectScalarOverload(Graph* graph);
+void selectScalarOverload(torch::nativert::Graph* graph);
 
-std::string selectScalarOverloadName(const Node& node);
+std::string selectScalarOverloadName(const torch::nativert::Node& node);
 
 } // namespace torch::nativert

@@ -4,8 +4,7 @@ circular dependencies.
 """
 
 import functools
-from collections.abc import Callable
-from typing import Optional, overload, TypeVar, Union
+from typing import Callable, Literal, Optional, overload, TypeVar, Union
 from typing_extensions import ParamSpec
 
 
@@ -21,7 +20,7 @@ def _disable_dynamo(
 
 @overload
 def _disable_dynamo(
-    fn: None = None, recursive: bool = True
+    fn: Literal[None] = None, recursive: bool = True
 ) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]: ...
 
 

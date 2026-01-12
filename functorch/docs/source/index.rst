@@ -55,7 +55,7 @@ Check out our `whirlwind tour <whirlwind_tour>`_ or some of our tutorials mentio
    :caption: functorch: Getting Started
 
    install
-   tutorials/whirlwind_tour.ipynb
+   notebooks/whirlwind_tour.ipynb
    ux_limitations
 
 .. toctree::
@@ -70,9 +70,9 @@ Check out our `whirlwind tour <whirlwind_tour>`_ or some of our tutorials mentio
    :maxdepth: 1
    :caption: functorch Tutorials
 
-   tutorials/jacobians_hessians.ipynb
-   tutorials/ensembling.ipynb
-   tutorials/per_sample_grads.ipynb
-   tutorials/neural_tangent_kernels.ipynb
-   tutorials/aot_autograd_optimizations.ipynb
-   tutorials/minifier.ipynb
+   notebooks/jacobians_hessians.ipynb
+   notebooks/ensembling.ipynb
+   notebooks/per_sample_grads.ipynb
+   notebooks/neural_tangent_kernels.ipynb
+   notebooks/aot_autograd_optimizations.ipynb
+   notebooks/minifier.ipynb

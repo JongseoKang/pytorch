@@ -8,7 +8,7 @@ import os
 import sys
 import textwrap
 from itertools import chain, count
-from typing import Any, Optional, Protocol, TYPE_CHECKING, Union
+from typing import Any, Callable, Optional, Protocol, TYPE_CHECKING, Union
 
 import sympy
 
@@ -21,8 +21,7 @@ from torch.fx.experimental.symbolic_shapes import ConvertIntKey, DivideByKey, Sy
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.symbol import symbol_is_type, SymT
 
-from .. import config, cpp_builder, ir
-from ..ir import ExternKernel
+from .. import config, ir
 from ..utils import _align, DeferredLineBase, LineContext, normalize_name
 from ..virtualized import V
 from .aoti_hipify_utils import maybe_hipify_code_wrapper
@@ -37,14 +36,12 @@ from .wrapper import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     from ..graph import GraphLowering
 
     # At most, the list nesting can go one layer deep.
     _OUTPUT_ARGS_TYPE = list[Union[Optional[str], list[Optional[str]]]]
-
-    from ..scheduler import BaseSchedulerNode
 
 
 class HasWriteLine(Protocol):
@@ -61,15 +58,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
             self.device = "cpu"
         # must be initialized prior to calling super().__init__()
         self.included_devices: OrderedSet[str] = OrderedSet()
-        self.model_class_name_suffix = (
-            ""
-            if config.aot_inductor.dynamic_linkage
-            else config.aot_inductor.model_name_for_generated_files
-        )
-        self.aoti_model_class_name = f"AOTInductorModel{self.model_class_name_suffix}"
-
         super().__init__()
-
         self.declare = "auto "
         self.declare_maybe_reference = "decltype(auto) "
         self.ending = ";"
@@ -120,12 +109,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         # e.g. const double** is possible, but not const double* const*.  This means
         # that an array containing pointers must _already_ be properly const-qualified
         # by the c_type, and not add additional const-ness.
-        # MSVC does not support implicitly converting a const iterator to a const pointer.
-        ptr_call = (
-            "data()"
-            if force_mutable or c_type.endswith("*") or cpp_builder.is_msvc_cl()
-            else "cbegin()"
-        )
+        ptr_call = "data()" if force_mutable or c_type.endswith("*") else "cbegin()"
         return (
             f"std::array<{c_type}, {len(elements)}>{{{', '.join(elements)}}}.{ptr_call}"
         )
@@ -158,12 +142,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
         )
         new_args = []
         for idx, arg in enumerate(call_args):
-            if isinstance(arg_types[idx], str) and "*" in arg_types[idx]:
+            if "*" in arg_types[idx]:
                 new_args.append(f"({arg_types[idx]})({arg}.data_ptr())")
             else:
-                # arg is a scalar - ensure it's a string for C++ codegen
-                # With Triton support, arg might be a SymPy expression or other type
-                new_args.append(str(arg) if not isinstance(arg, str) else arg)
+                # arg is a scalar
+                new_args.append(arg)
         # debug printer related logic for cpp kernel type.
         debug_printer_manager = V.graph.wrapper_code.debug_printer
         debug_printer_manager.set_printer_args(
@@ -222,34 +205,23 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 """
             )
 
-        for device in V.graph.device_types:
-            if device != "meta":
-                self.add_device_include(device)
+        self.add_device_include(self.device)
 
         if V.graph.aot_mode:
-            if config.aot_inductor.dynamic_linkage:
-                with open(
-                    os.path.join(
-                        os.path.dirname(__file__), "aoti_runtime", "interface.cpp"
-                    )
-                ) as f:
-                    self.header.splice(f.read())
-            else:
-                # we produce a separate model header for each model in static linkage
-                self.header.splice(f"""#include \"{self.model_class_name_suffix}.h\"""")
+            with open(
+                os.path.join(os.path.dirname(__file__), "aoti_runtime", "interface.cpp")
+            ) as f:
+                self.header.splice(f.read())
             self.header.splice("\n")
 
-        if config.cpp.enable_kernel_profile:
-            self.header.splice(
-                "#include <torch/csrc/inductor/aoti_runtime/kernel_context_tls.h>"
-            )
-            self.header.splice(
-                """
-                namespace torch::aot_inductor {
-                thread_local KernelContext* tls_kernel_context = nullptr;
-                }
-                """
-            )
+        enable_kernel_profile = config.cpp.enable_kernel_profile and sys.platform in [
+            "linux",
+            "win32",
+        ]
+        if config.profiler_mark_wrapper_call or enable_kernel_profile:
+            # No C shim for profiling APIs, assuming profiling is a debugging feature which
+            # does not provide any ABI compatibility promise.
+            self.header.splice("#include <ATen/record_function.h>")
 
     def _include_extra_header(self, header: str):
         # This is needed for cpp to python dtype conversion
@@ -525,8 +497,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
     def write_wrapper_decl(self):
         inputs_len = len(V.graph.graph_inputs.keys())
         if V.graph.aot_mode:
-            self.codegen_additional_funcs()
-
             if V.graph.const_module:
                 self.header.splice(V.graph.const_module.wrapper_code.header)
 
@@ -538,12 +508,12 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
             if V.graph.is_const_graph:
                 self.prefix.splice(
-                    f"""
-                    void {self.aoti_model_class_name}::_const_run_impl(
+                    """
+                    void AOTInductorModel::_const_run_impl(
                         std::vector<AtenTensorHandle>& output_handles,
                         DeviceStreamType stream,
                         AOTIProxyExecutorHandle proxy_executor
-                    ) {{
+                    ) {
                     """
                 )
             else:
@@ -551,18 +521,18 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     # If we do not split the constant graph, we'll just create
                     # an empty implementation when wrapping the main module.
                     self.prefix.splice(
-                        f"""
-                        void {self.aoti_model_class_name}::_const_run_impl(
+                        """
+                        void AOTInductorModel::_const_run_impl(
                             std::vector<AtenTensorHandle>& output_handles,
                             DeviceStreamType stream,
                             AOTIProxyExecutorHandle proxy_executor
-                        ) {{}}
+                        ) {}
 
                         """
                     )
 
-                run_impl_proto = f"""
-                    void {self.aoti_model_class_name}::run_impl(
+                run_impl_proto = """
+                    void AOTInductorModel::run_impl(
                         AtenTensorHandle*
                             input_handles, // array of input AtenTensorHandle; handles
                                             // are stolen; the array itself is borrowed
@@ -572,7 +542,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
                                             // borrowed
                         DeviceStreamType stream,
                         AOTIProxyExecutorHandle proxy_executor
-                    ) {{
+                    ) {
                         __check_inputs_outputs(input_handles, output_handles);
                     """
 
@@ -602,7 +572,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     # Weights are promoted in the JIT mode
                     num_args = len(V.graph.graph_inputs) + len(V.graph.constants)
                     # release GIL to support multiple instances inference (in different threads of the same process)
-                    self.prefix.splice("py::gil_scoped_release_simple release;")
+                    self.prefix.splice("py::gil_scoped_release release;")
 
                 self.prefix.splice(
                     f"""
@@ -634,7 +604,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 debug_printer_manager.codegen_model_inputs_value_print(
                     input_args_to_print=[
                         input_key
-                        for input_key in V.graph.graph_inputs
+                        for input_key in V.graph.graph_inputs.keys()
                         if input_key.startswith("arg")
                     ]
                 )
@@ -644,10 +614,10 @@ class CppWrapperCpu(PythonWrapperCodegen):
             ), "Expect all constants to be Tensor"
             for idx, constants_key in enumerate(V.graph.constants.keys()):
                 if V.graph.aot_mode:
-                    # Weights are stored in constants_ and owned by ConstantHandle there.
+                    # Weights are stored in constants_ and owned by RAIIAtenTensorHandle there.
                     # Don't call std::move here because it will cause constants_ to lose the ownership.
                     self.prefix.writeline(
-                        f"""[[maybe_unused]] auto& {constants_key} = constants_->at({idx});"""
+                        f"""[[maybe_unused]] auto {constants_key} = constants_->at({idx});"""
                     )
                 else:
                     # Append constants as inputs to the graph
@@ -682,9 +652,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
         code.writeline(
             f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_get_device_type({name}, &{name}_device_type));"
         )
-
-    def codegen_additional_funcs(self):
-        pass
 
     def codegen_model_kernels(self):
         self.prefix.writeline("namespace {")
@@ -739,28 +706,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     )
             self.prefix.writeline("}")
 
-    # MSVC string was longer than the limit of 16380 single-byte characters.
-    # https://learn.microsoft.com/en-us/cpp/error-messages/compiler-errors-1/compiler-error-c2026
-    MSVC_C2026_MAX_STRING_LENGTH = 16000
-
-    def codegen_write_arg_with_large_length_string(
-        self,
-        arg_name: str,
-        arg_str_val: str,
-        max_truncate_length: int = MSVC_C2026_MAX_STRING_LENGTH,
-    ):
-        def truncate_string(s: str, length: int) -> list[str]:
-            return [s[i : i + length] for i in range(0, len(s), length)]
-
-        if len(arg_str_val) > max_truncate_length:
-            truncated_strs = truncate_string(arg_str_val, max_truncate_length)
-            self.prefix.writeline(f"{arg_name} =")
-            for truncate_str in truncated_strs:
-                self.prefix.writeline(f'R"({truncate_str})"')
-            self.prefix.writeline(";")
-        else:
-            self.prefix.writeline(f'{arg_name} = R"({arg_str_val})";')
-
     def codegen_model_constructor(self):
         """
         // Generated code example
@@ -785,14 +730,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
         num_outputs = len(V.graph.graph_outputs)
         num_constants = len(V.graph.constants)
         include_weights = (
-            "true"
-            if config.aot_inductor.package_constants_in_so
-            and config.aot_inductor.package_constants_on_disk_format != "binary_blob"
-            else "false"
+            "true" if config.aot_inductor.package_constants_in_so else "false"
         )
         self.prefix.splice(
             f"""
-            {self.aoti_model_class_name}::{self.aoti_model_class_name}(std::shared_ptr<ConstantMap> constants_map,
+            AOTInductorModel::AOTInductorModel(std::shared_ptr<ConstantMap> constants_map,
                                                std::shared_ptr<std::vector<ConstantHandle>> constants_array,
                                                const std::string& device_str,
                                                std::optional<std::string> cubin_dir)
@@ -814,7 +756,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
             all_cuda = all(
                 V.graph.get_original_value_of_constant(name).is_cuda
-                for name in V.graph.constants
+                for name in V.graph.constants.keys()
                 if name not in V.graph.folded_constants
             )
             for idx, name in enumerate(V.graph.constants.keys()):
@@ -911,16 +853,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     .replace("\t", "\\t")
                 )
 
-            # Origin code: self.prefix.writeline(f'in_spec_ = R"({config.aot_inductor.serialized_in_spec})";')
-            # Fix msvc C2026 error via codegen_write_arg_with_large_length_string
-            self.codegen_write_arg_with_large_length_string(
-                arg_name="in_spec_", arg_str_val=config.aot_inductor.serialized_in_spec
+            self.prefix.writeline(
+                f'in_spec_ = R"({config.aot_inductor.serialized_in_spec})";'
             )
-            # Origin code: self.prefix.writeline(f'out_spec_ = R"({config.aot_inductor.serialized_out_spec})";')
-            # Fix msvc C2026 error via codegen_write_arg_with_large_length_string
-            self.codegen_write_arg_with_large_length_string(
-                arg_name="out_spec_",
-                arg_str_val=config.aot_inductor.serialized_out_spec,
+            self.prefix.writeline(
+                f'out_spec_ = R"({config.aot_inductor.serialized_out_spec})";'
             )
 
             for idx, output in enumerate(V.graph.graph_outputs):
@@ -954,12 +891,12 @@ class CppWrapperCpu(PythonWrapperCodegen):
         """
 
         self.prefix.splice(
-            f"""
-            std::unordered_map<std::string, AtenTensorHandle> {self.aoti_model_class_name}::const_run_impl(
+            """
+            std::unordered_map<std::string, AtenTensorHandle> AOTInductorModel::const_run_impl(
                 DeviceStreamType stream,
                 AOTIProxyExecutorHandle proxy_executor,
                 bool initialization
-            ) {{
+            ) {
             """
         )
         if not config.aot_inductor.use_runtime_constant_folding:
@@ -1108,7 +1045,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
             output_buffer = V.graph.graph_outputs[idx]
             if isinstance(output_buffer, ir.BaseView):
                 output_storage = output_buffer.unwrap_view()
-                assert isinstance(output_storage, (ir.BaseView, ir.MutableBox))
                 if isinstance(output_storage.data, ir.ConstantBuffer):
                     is_constant_buffer = True
 
@@ -1142,7 +1078,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
     def generate_before_suffix(self, result):
         if not V.graph.is_const_graph:
             if V.graph.aot_mode:
-                result.writeline(f"}} // {self.aoti_model_class_name}::run_impl")
+                result.writeline("} // AOTInductorModel::run_impl")
             else:
                 result.writeline("} // inductor_entry_impl")
 
@@ -1150,7 +1086,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         """Generates the end of the code block, and any code needed to call it."""
         if V.graph.aot_mode:
             if V.graph.is_const_graph:
-                result.writeline(f"}} // {self.aoti_model_class_name}::_const_run_impl")
+                result.writeline("} // AOTInductorModel::_const_run_impl")
             else:
                 result.writeline("} // namespace torch::aot_inductor\n\n\n")
             return
@@ -1189,7 +1125,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
             """
         )
 
-        wrapper_body = "input_tensors = [arg if isinstance(arg, torch.Tensor) else torch.tensor(arg, device='cpu') for arg in args]"
+        wrapper_body = "input_tensors = [arg if isinstance(arg, torch.Tensor) else torch.tensor(arg) for arg in args]"
         if V.graph.constants:
             # Append constants to the input args for cpp wrapper.
             # Python wrapper directly gets the value inside the wrapper call
@@ -1267,7 +1203,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
         device: str,
         *,
         debug_args: Optional[list[str]] = None,
-        stack_traces: Optional[OrderedSet[str]] = None,
     ) -> None:
         """debug_args kwarg allows CppWrapperCpuArrayRef to pass in wrapped arguments in
         place of args while preserving debug printer output."""
@@ -1284,26 +1219,19 @@ class CppWrapperCpu(PythonWrapperCodegen):
         ]
         with debug_printer_manager:
             shim_fn = self.get_c_shim_func_name(kernel, device)
-            shim_fn_codes = [
+            shim_fn_codes = (
                 f"AOTI_TORCH_ERROR_CODE_CHECK({shim_fn}({', '.join(args)}));"
-            ]
+            )
             if enable_kernel_profile:
-                stack_trace_str = 'R"('
-                if stack_traces:
-                    for stack_trace in stack_traces:
-                        for line in stack_trace.split("\n"):
-                            stack_trace_str += f"\n{line}"
-                        stack_trace_str += "\n"
-                stack_trace_str += ')"'
-
-                shim_fn_codes = [
-                    "{",
-                    f"""KernelContextGuard _ctx("{shim_fn}", {stack_trace_str});""",
-                    f"""RAIIAtenRecordFunctionHandle record_{shim_fn}_("{shim_fn}", nullptr);""",
-                    shim_fn_codes[0],
-                    "}",
-                ]
-            self.writelines(shim_fn_codes)
+                shim_fn_codes = textwrap.dedent(
+                    f"""
+                    {{
+                      RECORD_FUNCTION("{shim_fn}", c10::ArrayRef<c10::IValue>());
+                      {shim_fn_codes}
+                    }}
+                    """
+                )
+            self.writeline(shim_fn_codes)
 
     def generate_c_shim_extern_kernel_alloc(
         self, extern_kernel: ir.ExternKernelAlloc, args: list[str]
@@ -1321,22 +1249,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
             args = [*args, f"&{output_handle_name}"]
 
         device = d.type if (d := extern_kernel.get_device()) else self.device
-
         self.generate_c_shim_extern_kernel_call(
             extern_kernel.get_kernel_name(), args, device
         )
 
-        if extern_kernel.python_kernel_name in (
-            "torch.ops._c10d_functional.all_reduce_.default",
-            "torch.ops._c10d_functional.wait_tensor.default",
-        ):
-            # all_reduce_ is an inplace op and its returned tensor is not used anywhere.
-            # wait_tensor returns its input without any modification and the returned tensor is not used anywhere.
-            # In both cases, we can immediately delete the returned AtenTensorHandle to reduce its lifetime.
-            self.writeline(
-                f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_delete_tensor_object({output_handle_name}));"
-            )
-        elif not is_inplace:
+        if not is_inplace:
             self.writeline(f"RAIIAtenTensorHandle {name}({output_handle_name});")
 
     def _generate_extern_kernel_alloc_helper(self, extern_kernel, args):
@@ -1380,7 +1297,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 raise NotImplementedError(f"unsupported type of {output=}")
         args = args + output_args
         device = d.type if (d := fallback_kernel.get_device()) else self.device
-
         self.generate_c_shim_extern_kernel_call(
             fallback_kernel.cpp_kernel_name,  # type: ignore[arg-type]
             args,
@@ -1396,7 +1312,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
         out_view: Optional[str],
         args: list[str],
         device: str,
-        stack_traces: Optional[OrderedSet[str]] = None,
     ) -> None:
         if out_view:
             out_name = f"{out}_as_strided"
@@ -1405,19 +1320,9 @@ class CppWrapperCpu(PythonWrapperCodegen):
         else:
             args.insert(0, out)
 
-        self.generate_c_shim_extern_kernel_call(
-            kernel, args, device, stack_traces=stack_traces
-        )
+        self.generate_c_shim_extern_kernel_call(kernel, args, device)
 
-    def _get_scatter_reduce_enum(self, reduce):
-        # Follow aten/src/ATen/native/ReductionType.h:get_operator_enum
-        get_operator_enum = {"add": "sum", "multiply": "prod"}
-        if reduce in get_operator_enum:
-            reduce = get_operator_enum[reduce]
-
-        return reduce
-
-    def _generate_scatter_fallback(
+    def generate_scatter_fallback(
         self,
         output,
         inputs,
@@ -1426,13 +1331,9 @@ class CppWrapperCpu(PythonWrapperCodegen):
         src_is_tensor,
         reduce,
         kwargs,
-        device,
     ):
-        reduce = self._get_scatter_reduce_enum(reduce)
-
         # call the ABI shim function instead of the ATen one
-        self.add_device_include(device)
-        cpp_kernel_name = self.get_c_shim_func_name(cpp_kernel_name, device)
+        cpp_kernel_name = self.get_c_shim_func_name(cpp_kernel_name, self.device)
         # TODO: consider remove "_out" and add missing inplace variants to fallback_ops.py
         cpp_kernel_name = cpp_kernel_name.replace("__", "_") + "_out"
         inputs_wrapped = [str(x) for x in inputs]
@@ -1451,7 +1352,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         line += ");"
         self.writeline(line)
 
-    def _generate_index_put_fallback(self, kernel, x, indices, values, accumulate):
+    def generate_index_put_fallback(self, kernel, x, indices, values, accumulate):
         # TODO: update aoti_torch_index_put_out in ir.py to use autogen out version
         # See the comment in codegen_reinterpret_view about why having something like
         # RAIIAtenTensorHandle(tmp_tensor_handle_2) in a tmp array can cause the corresponding
@@ -1510,7 +1411,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         else:
             self.writeline(f"{arg.inner} = {cexpr(arg.inner_expr)};")
 
-    def _codegen_dynamic_scalar(self, node):
+    def codegen_dynamic_scalar(self, node):
         (data,) = (t.codegen_reference() for t in node.inputs)
         self.codegen_tensor_item(node.inputs[0].get_dtype(), data, f"{node.sym}_raw")
 
@@ -1529,59 +1430,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
         # record in unbacked_symbol_decls so we won't generate a declaration of the symbol again
         self.unbacked_symbol_decls.add(str(node.sym))
 
-    def codegen_dynamic_select_index(self, node, clamp):
-        index_cpp_str = self.val_to_arg_str_for_prim_type(node.index, int)
-        size_cpp_str = self.val_to_arg_str_for_prim_type(node.size, int)
-
-        # codegen index
-        sym = node.unbacked_offset_symbol
-        index_str = (
-            f"{index_cpp_str} < 0 ? {index_cpp_str} + "
-            f"{self.val_to_arg_str_for_prim_type(node.size, int)}: {index_cpp_str}"
-        )
-        self.writeline(f"auto {sym}_index = {index_str};")
-        index_str_clamped = (
-            f"{sym}_index < 0 ? 0 : ({sym}_index > {size_cpp_str} ? {size_cpp_str} : {sym}_index)"
-            if clamp
-            else f"{sym}_index"
-        )
-        self.writeline(f"auto {sym}_index_clamped = {index_str_clamped};")
-        self.writeline(
-            f"auto {sym} = {self.val_to_arg_str_for_prim_type(node.base_offset, int)} + "
-            f"{self.val_to_arg_str_for_prim_type(node.base_dim_stride, int)} * {sym}_index_clamped;"
-        )
-        # record in unbacked_symbol_decls so we won't generate a declaration of the symbol again
-        self.unbacked_symbol_decls.add(str(sym))
-
-    def codegen_dynamic_slice_size(self, node):
-        start_cpp_str = self.val_to_arg_str_for_prim_type(node.start, int)
-        end_cpp_str = self.val_to_arg_str_for_prim_type(node.end, int)
-        size_cpp_str = self.val_to_arg_str_for_prim_type(node.size, int)
-        step_cpp_str = self.val_to_arg_str_for_prim_type(node.step, int)
-        sym = node.unbacked_size_symbol
-
-        def codegen_clamp(index_str, start=True):
-            suf = "st" if start else "en"
-            index_ = f"{sym}_{suf}_index"
-            self.writeline(
-                f"int64_t {index_} = {index_str} < 0 ? {index_str} + {size_cpp_str} : {index_str};"
-            )
-            self.writeline(
-                f"int64_t {sym}_{suf}_cl = {index_} < 0 ? 0 : ({index_} > {size_cpp_str} ? {size_cpp_str} : {index_});"
-            )
-
-        codegen_clamp(start_cpp_str, start=True)
-        codegen_clamp(end_cpp_str, start=False)
-        if node.step == 1:
-            step_str = f"{sym}_en_cl - {sym}_st_cl"
-        else:
-            step_str = (
-                f"({sym}_en_cl - {sym}_st_cl + {step_cpp_str} - 1) / {step_cpp_str}"
-            )
-        self.writeline(f"int64_t {sym}_with_step = {step_str};")
-        self.writeline(f"int64_t {sym} = {sym}_with_step < 0 ? 0 : {sym}_with_step;")
-        self.unbacked_symbol_decls.add(str(sym))
-
     def make_buffer_free(self, buffer):
         return (
             ""
@@ -1598,7 +1446,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
     def generate_profiler_mark_wrapper_call(self, stack):
         self.wrapper_call.writeline(
-            'RAIIAtenRecordFunctionHandle record_inductor_wrapper_call_("inductor_wrapper_call", nullptr);'
+            'RECORD_FUNCTION("inductor_wrapper_call", c10::ArrayRef<c10::IValue>());'
         )
 
     def generate_start_graph(self):
@@ -1655,25 +1503,12 @@ class CppWrapperCpu(PythonWrapperCodegen):
         # This is why writeline needs to explicitly passed in as a parameter.
         var = f"int_array_{next(self.int_array_id)}"
         ctype = "int64_t"
-        if int_array == "{}":
-            #  An array of unknown bound cannot be initialized with {}.
+        if var not in self.declared_int_array_vars:
+            self.declared_int_array_vars.add(var)
             if known_statically:
-                if config.cpp.use_constexpr_for_int_array:
-                    writeline(f"static constexpr {ctype} *{var}=nullptr;")
-                else:
-                    writeline(f"static const {ctype} *{var}=nullptr;")
+                writeline(f"static constexpr {ctype} {var}[] = {int_array};")
             else:
-                writeline(f"const {ctype} *{var}=nullptr;")
-        else:
-            if var not in self.declared_int_array_vars:
-                self.declared_int_array_vars.add(var)
-                if known_statically:
-                    if config.cpp.use_constexpr_for_int_array:
-                        writeline(f"static constexpr {ctype} {var}[] = {int_array};")
-                    else:
-                        writeline(f"static const {ctype} {var}[] = {int_array};")
-                else:
-                    writeline(f"const {ctype} {var}[] = {int_array};")
+                writeline(f"const {ctype} {var}[] = {int_array};")
         return var
 
     def make_buffer_allocation(self, buffer):
@@ -1684,11 +1519,10 @@ class CppWrapperCpu(PythonWrapperCodegen):
             buffer.get_size(),
             buffer.get_stride(),
             V.graph.get_allocation_size(buffer),
-            buffer.get_is_pinned(),
         )
 
     def make_allocation(
-        self, name, device, dtype, shape, stride, allocation_shape=None, is_pinned=False
+        self, name, device, dtype, shape, stride, allocation_shape=None
     ):
         if allocation_shape is None:
             allocation_shape = shape
@@ -1740,9 +1574,8 @@ class CppWrapperCpu(PythonWrapperCodegen):
         ]
 
         self.wrapper_call.writeline(f"AtenTensorHandle {handle_name};")
-        pinned_str = "_pinned" if is_pinned else ""
         self.wrapper_call.writeline(
-            f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_empty_strided{pinned_str}({', '.join(args)}));"
+            f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_empty_strided({', '.join(args)}));"
         )
 
         if allocation_size != size:
@@ -1757,15 +1590,10 @@ class CppWrapperCpu(PythonWrapperCodegen):
             self.wrapper_call.writeline(
                 f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_as_strided({', '.join(args)}));"
             )
-            self.wrapper_call.writeline(
-                f"wrap_with_raii_handle_if_needed({old_handle_name});"
-            )
 
         return f"RAIIAtenTensorHandle {name}({handle_name});"
 
-    def codegen_alloc_from_pool(
-        self, name, offset, dtype, shape, stride
-    ) -> tuple[str, list[str]]:
+    def codegen_alloc_from_pool(self, name, offset, dtype, shape, stride) -> str:
         size = self.codegen_shape_tuple(shape)
         stride = self.codegen_shape_tuple(stride)
         tmp_name = f"tmp_tensor_handle_{next(self.tmp_tensor_id)}"
@@ -1782,14 +1610,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
             ),
             f"&{tmp_name}",
         ]
-        # We return the lines instead of writing here because writing here is bug prune.
-        # If you write aoti_torch__alloc_from_pool lines, you must write the RAIIAtenTensorHandle
-        # as well, otherwise you get memory leaks
-        allocations_to_write = [
-            f"AtenTensorHandle {tmp_name};",
-            f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch__alloc_from_pool({', '.join(args)}));",
-        ]
-        return f"RAIIAtenTensorHandle({tmp_name})", allocations_to_write
+        self.wrapper_call.writeline(f"AtenTensorHandle {tmp_name};")
+        self.wrapper_call.writeline(
+            f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch__alloc_from_pool({', '.join(args)}));"
+        )
+        return f"RAIIAtenTensorHandle({tmp_name})"
 
     def codegen_reinterpret_view(
         self,
@@ -1904,7 +1729,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         # ```
         return final_tensor_str
 
-    def codegen_device_copy(self, src, dst, non_blocking: Union[bool, str]):
+    def codegen_device_copy(self, src, dst, non_blocking: bool):
         """This function is overridden by cpp_wrapper_cpu_array_ref, so we don't need to
         handle cases where dst is not an AtenTensorHandle."""
         self.writeline(
@@ -2009,9 +1834,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         finally:
             self.pop_codegened_graph()
 
-    def codegen_while_loop(self, while_loop, stack_output=False):
-        if stack_output:
-            raise NotImplementedError("NYI cpp wrapper for while_loop_stack_output")
+    def codegen_while_loop(self, while_loop):
         is_bool_pred = isinstance(
             while_loop.cond_subgraph.graph.graph_outputs[0], ir.ShapeAsConstantBuffer
         )
@@ -2372,7 +2195,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
         scoped_lines.writeline("{")
         with scoped_lines.indent():
-            scoped_lines.writeline("py::gil_scoped_acquire_simple acquire;")
+            scoped_lines.writeline("py::gil_scoped_acquire acquire;")
             scoped_lines.writelines(lines_in_scope.split("\n"))
         scoped_lines.writelines("}")
         return scoped_lines._lines
@@ -2562,13 +2385,13 @@ if (!custom_op_wrapper) {
                     codegen_arg = codegen_arg.removeprefix("&")
 
                     if codegen_arg == "nullptr":
-                        return "torch::stable::detail::from(std::nullopt)"
+                        return "from(std::nullopt)"
 
                     var_name = f"tmp_var_{next(tmp_var_number)}"
                     dispatch_lines.writeline(
                         f"std::optional {var_name}{{{parse_arg(arg_type.getElementType(), codegen_arg)}}};"
                     )
-                    return f"torch::stable::detail::from({var_name})"
+                    return f"from({var_name})"
 
                 raii_var = self.create_tmp_raii_handle_var_if_needed(
                     codegen_arg, dispatch_lines
@@ -2585,11 +2408,11 @@ if (!custom_op_wrapper) {
                         dispatch_lines.writeline(
                             f"aoti_torch_new_tensor_handle({raii_var}, &{var_name});"
                         )
-                        return f"torch::stable::detail::from({var_name})"
+                        return f"from({var_name})"
                     # If the RAII tensor _is_ a temporary scoped to this fallback call,
                     # simply release and steal the handle.
-                    return f"torch::stable::detail::from({raii_var}.release())"
-                return f"torch::stable::detail::from({codegen_arg})"
+                    return f"from({raii_var}.release())"
+                return f"from({codegen_arg})"
 
             codegen_args = get_args()
             ivalue_args = (
@@ -2610,7 +2433,7 @@ if (!custom_op_wrapper) {
             if len(output_args) == 1 and (output := output_args[0]) is not None:
                 # result is a single tensor
                 dispatch_lines.writeline(
-                    f"{output} = torch::stable::detail::to<AtenTensorHandle>(dispatch_vars[0]);"
+                    f"{output} = to<AtenTensorHandle>(dispatch_vars[0]);"
                 )
             else:
                 # result is a tuple of tensors
@@ -2618,7 +2441,7 @@ if (!custom_op_wrapper) {
                     if output_arg is None:
                         continue
                     dispatch_lines.writeline(
-                        f"{output_arg} = torch::stable::detail::to<AtenTensorHandle>(dispatch_vars[{idx}]);"
+                        f"{output_arg} = to<AtenTensorHandle>(dispatch_vars[{idx}]);"
                     )
 
         dispatch_lines.writeline("}")
@@ -2727,7 +2550,7 @@ if (!custom_op_wrapper) {
             "AtenTensorHandle", tensor_call_args, force_mutable=True
         )
 
-        extern_kernel_node_index = len(V.extern_kernel_nodes) - 1
+        extern_kernel_node_index = len(V.graph.extern_kernel_nodes) - 1
         self.writeline(
             f"aoti_torch_proxy_executor_call_function(proxy_executor, "
             f"{extern_kernel_node_index}, "
@@ -2922,54 +2745,3 @@ if (!custom_op_wrapper) {
             writer.writeline(call_str)
 
         return tmp_var_name
-
-    def write_kernel_context_guard_begin(
-        self,
-    ):
-        # Beginning of a kernel context guarded block.
-        # The block looks like this:
-        # {
-        # KernelContextGuard _ctx("{kernel_name}", {stack_trace_str});
-        # ... operations...
-        # }
-        self.writeline("{")
-
-    def write_kernel_context_guard_end(
-        self,
-    ):
-        # End of a kernel context guarded block.
-        self.writeline("}")
-
-    def write_kernel_context_guard(
-        self,
-        kernel_name: str,
-        node_schedule: Union[Sequence[BaseSchedulerNode], ExternKernel],
-    ):
-        def aggregate_stack_traces(
-            node_schedule: Union[Sequence[BaseSchedulerNode], ExternKernel],
-        ) -> OrderedSet[str]:
-            if isinstance(node_schedule, list):
-                return functools.reduce(
-                    lambda a, b: a | b,
-                    [
-                        # pyrefly: ignore [missing-attribute]
-                        node.node.get_stack_traces()
-                        for node in node_schedule
-                        if hasattr(node, "node") and node.node
-                    ],
-                    OrderedSet(),
-                )
-            elif isinstance(node_schedule, ExternKernel):
-                return node_schedule.get_stack_traces()
-            else:
-                return OrderedSet()
-
-        stack_trace_str = 'R"('
-        stack_traces = aggregate_stack_traces(node_schedule)
-
-        for stack_trace in stack_traces:
-            for line in stack_trace.split("\n"):
-                stack_trace_str += f"\n{line}"
-            stack_trace_str += "\n"
-        stack_trace_str += ')"'
-        self.writeline(f'KernelContextGuard _ctx("{kernel_name}", {stack_trace_str});')

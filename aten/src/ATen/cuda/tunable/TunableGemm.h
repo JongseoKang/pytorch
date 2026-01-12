@@ -96,13 +96,11 @@ class DefaultScaledGemmOp : public Callable<ScaledGemmParams<T>> {
           params->lda,
           params->a_dtype,
           params->a_scale_dtype,
-          params->a_scaling_type,
           params->b,
           params->b_scale_ptr,
           params->ldb,
           params->b_dtype,
           params->b_scale_dtype,
-          params->b_scaling_type,
           params->bias_ptr,
           params->bias_dtype,
           params->c,
@@ -110,7 +108,7 @@ class DefaultScaledGemmOp : public Callable<ScaledGemmParams<T>> {
           params->ldc,
           params->c_dtype,
           params->use_fast_accum,
-          std::nullopt /* alpha */);
+          params->use_rowwise);
       return OK;
     }
 };

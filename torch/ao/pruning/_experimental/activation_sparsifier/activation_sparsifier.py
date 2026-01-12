@@ -2,7 +2,7 @@
 import copy
 import warnings
 from collections import defaultdict
-from typing import Any
+from typing import Any, Optional
 
 import torch
 from torch import nn
@@ -128,15 +128,13 @@ class ActivationSparsifier:
         # if features are not None, then feature_dim must not be None
         features, feature_dim = args["features"], args["feature_dim"]
         if features is not None:
-            if feature_dim is None:
-                raise AssertionError("need feature dim to select features")
+            assert feature_dim is not None, "need feature dim to select features"
 
         # all the *_fns should be callable
         fn_keys = ["aggregate_fn", "reduce_fn", "mask_fn"]
         for key in fn_keys:
             fn = args[key]
-            if not callable(fn):
-                raise AssertionError(f"{fn} must be callable")
+            assert callable(fn), "function should be callable"
 
     def _aggregate_hook(self, name):
         """Returns hook that computes aggregate of activations passing through."""
@@ -160,9 +158,9 @@ class ActivationSparsifier:
                 # data should be a list [aggregated over each feature only]
                 if data is None:
                     out_data = [
-                        0 for _ in range(len(features))
-                    ]  # create one in case of 1st forward
-                    self.state[name]["mask"] = [0 for _ in range(len(features))]
+                        0 for _ in range(0, len(features))
+                    ]  # create one incase of 1st forward
+                    self.state[name]["mask"] = [0 for _ in range(0, len(features))]
                 else:
                     out_data = data  # a list
 
@@ -211,13 +209,11 @@ class ActivationSparsifier:
             - All the functions (fn) passed as argument will be called at a dim, feature level.
         """
         name = module_to_fqn(self.model, layer)
-        if name is None:
-            raise AssertionError("layer not found in the model")
+        assert name is not None, "layer not found in the model"  # satisfy mypy
 
         if name in self.data_groups:  # unregister layer if already present
             warnings.warn(
-                "layer already attached to the sparsifier, deregistering the layer and registering with new config",
-                stacklevel=2,
+                "layer already attached to the sparsifier, deregistering the layer and registering with new config"
             )
             self.unregister_layer(name=name)
 
@@ -251,7 +247,7 @@ class ActivationSparsifier:
         # or sparsify_hook()
         self.data_groups[name]["hook_state"] = "aggregate"  # aggregate hook is attached
 
-    def get_mask(self, name: str | None = None, layer: nn.Module | None = None):
+    def get_mask(self, name: Optional[str] = None, layer: Optional[nn.Module] = None):
         """
         Returns mask associated to the layer.
 
@@ -264,15 +260,14 @@ class ActivationSparsifier:
             Hence, if get_mask() is called before model.forward(), an
             error will be raised.
         """
-        if name is None and layer is None:
-            raise AssertionError("Need at least name or layer obj to retrieve mask")
+        assert name is not None or layer is not None, (
+            "Need at least name or layer obj to retrieve mask"
+        )
 
         if name is None:
-            if layer is None:
-                raise AssertionError("layer must be provided when name is None")
+            assert layer is not None
             name = module_to_fqn(self.model, layer)
-            if name is None:
-                raise AssertionError("layer not found in the specified model")
+            assert name is not None, "layer not found in the specified model"
 
         if name not in self.state:
             raise ValueError("Error: layer with the given name not found")
@@ -341,7 +336,7 @@ class ActivationSparsifier:
                 return input_data * mask
             else:
                 # apply per feature, feature_dim
-                for feature_idx in range(len(features)):
+                for feature_idx in range(0, len(features)):
                     feature = (
                         torch.Tensor([features[feature_idx]])
                         .long()
@@ -455,8 +450,7 @@ class ActivationSparsifier:
         for name, config in self.data_groups.items():
             # fetch layer
             layer = fqn_to_module(self.model, name)
-            if layer is None:
-                raise AssertionError(f"layer {name} not found in the model")
+            assert layer is not None  # satisfy mypy
 
             # if agg_mode is True, then layer in aggregate mode
             if "hook_state" in config and config["hook_state"] == "aggregate":

@@ -3,17 +3,11 @@
 import importlib
 import math
 import warnings
-from collections.abc import Callable
-from typing import Any as _Any, Optional, TYPE_CHECKING
+from typing import Callable, Optional, TYPE_CHECKING, Union
 
 import torch
 from torch import _VF, sym_int as _sym_int, Tensor
-from torch._C import (
-    _add_docstr,
-    _infer_size,
-    _ScalingType as ScalingType,
-    _SwizzleType as SwizzleType,
-)
+from torch._C import _add_docstr, _infer_size
 from torch._jit_internal import (
     _overload,
     boolean_dispatch,
@@ -31,10 +25,6 @@ from torch.overrides import (
     has_torch_function_variadic,
 )
 
-
-# Set visibility of the bound enums to this module
-ScalingType.__module__ = "torch.nn.functional"
-SwizzleType.__module__ = "torch.nn.functional"
 
 if TYPE_CHECKING:
     from torch.types import _dtype as DType
@@ -348,6 +338,9 @@ avg_pool1d(input, kernel_size, stride=None, padding=0, ceil_mode=False, count_in
 Applies a 1D average pooling over an input signal composed of several
 input planes.
 
+.. note::
+    pad should be at most half of effective kernel size.
+
 See :class:`~torch.nn.AvgPool1d` for details and output shape.
 
 Args:
@@ -356,9 +349,8 @@ Args:
       tuple `(kW,)`
     stride: the stride of the window. Can be a single number or a tuple
       `(sW,)`. Default: :attr:`kernel_size`
-    padding: implicit zero paddings on both sides of the input. Can be a single
-      number or a tuple `(padW,)`. Should be at most half of effective kernel
-      size, that is :math:`((kernelSize - 1) * dilation + 1) / 2`. Default: 0
+    padding: implicit zero paddings on both sides of the input. Can be a
+      single number or a tuple `(padW,)`. Default: 0
     ceil_mode: when True, will use `ceil` instead of `floor` to compute the
         output shape. Default: ``False``
     count_include_pad: when True, will include the zero-padding in the
@@ -384,6 +376,9 @@ Applies 2D average-pooling operation in :math:`kH \times kW` regions by step siz
 :math:`sH \times sW` steps. The number of output features is equal to the number of
 input planes.
 
+.. note::
+    pad should be at most half of effective kernel size.
+
 See :class:`~torch.nn.AvgPool2d` for details and output shape.
 
 Args:
@@ -393,9 +388,7 @@ Args:
     stride: stride of the pooling operation. Can be a single number, a single-element tuple or a
       tuple `(sH, sW)`. Default: :attr:`kernel_size`
     padding: implicit zero paddings on both sides of the input. Can be a
-      single number, a single-element tuple or a tuple `(padH, padW)`.
-      Should be at most half of effective kernel size, that
-      is :math:`((kernelSize - 1) * dilation + 1) / 2`. Default: 0
+      single number, a single-element tuple or a tuple `(padH, padW)`. Default: 0
     ceil_mode: when True, will use `ceil` instead of `floor` in the formula
         to compute the output shape. Default: ``False``
     count_include_pad: when True, will include the zero-padding in the
@@ -414,6 +407,9 @@ Applies 3D average-pooling operation in :math:`kT \times kH \times kW` regions b
 size :math:`sT \times sH \times sW` steps. The number of output features is equal to
 :math:`\lfloor\frac{\text{input planes}}{sT}\rfloor`.
 
+.. note::
+    pad should be at most half of effective kernel size.
+
 See :class:`~torch.nn.AvgPool3d` for details and output shape.
 
 Args:
@@ -423,9 +419,7 @@ Args:
     stride: stride of the pooling operation. Can be a single number or a
       tuple `(sT, sH, sW)`. Default: :attr:`kernel_size`
     padding: implicit zero paddings on both sides of the input. Can be a
-      single number or a tuple `(padT, padH, padW)`. Should be at most half
-      of effective kernel size, that is :math:`((kernelSize - 1) * dilation + 1) / 2`.
-      Default: 0
+      single number or a tuple `(padT, padH, padW)`, Default: 0
     ceil_mode: when True, will use `ceil` instead of `floor` in the formula
         to compute the output shape
     count_include_pad: when True, will include the zero-padding in the
@@ -1078,7 +1072,7 @@ def max_unpool3d(
 
 def lp_pool3d(
     input: Tensor,
-    norm_type: int | float,
+    norm_type: Union[int, float],
     kernel_size: BroadcastingList3[int],
     stride: Optional[BroadcastingList3[int]] = None,
     ceil_mode: bool = False,
@@ -1088,9 +1082,6 @@ def lp_pool3d(
 
     If the sum of all inputs to the power of `p` is
     zero, the gradient is set to zero as well.
-
-    When ``ceil_mode`` is ``True``, sliding windows may go off-bounds if they start within the left
-    padding or the input. Sliding windows that would start in the right padded region are ignored.
 
     See :class:`~torch.nn.LPPool3d` for details.
     """
@@ -1119,7 +1110,7 @@ def lp_pool3d(
 
 def lp_pool2d(
     input: Tensor,
-    norm_type: int | float,
+    norm_type: Union[int, float],
     kernel_size: BroadcastingList2[int],
     stride: Optional[BroadcastingList2[int]] = None,
     ceil_mode: bool = False,
@@ -1129,9 +1120,6 @@ def lp_pool2d(
 
     If the sum of all inputs to the power of `p` is
     zero, the gradient is set to zero as well.
-
-    When ``ceil_mode`` is ``True``, sliding windows may go off-bounds if they start within the left
-    padding or the input. Sliding windows that would start in the right padded region are ignored.
 
     See :class:`~torch.nn.LPPool2d` for details.
     """
@@ -1158,7 +1146,7 @@ def lp_pool2d(
 
 def lp_pool1d(
     input: Tensor,
-    norm_type: int | float,
+    norm_type: Union[int, float],
     kernel_size: int,
     stride: Optional[BroadcastingList1[int]] = None,
     ceil_mode: bool = False,
@@ -1167,9 +1155,6 @@ def lp_pool1d(
 
     If the sum of all inputs to the power of `p` is
     zero, the gradient is set to zero as well.
-
-    When ``ceil_mode`` is ``True``, sliding windows may go off-bounds if they start within the left
-    padding or the input. Sliding windows that would start in the right padded region are ignored.
 
     See :class:`~torch.nn.LPPool1d` for details.
     """
@@ -1275,7 +1260,6 @@ def adaptive_max_pool2d_with_indices(
             output_size,
             return_indices=return_indices,
         )
-    # pyrefly: ignore [bad-argument-type]
     output_size = _list_with_default(output_size, input.size())
     return torch._C._nn.adaptive_max_pool2d(input, output_size)
 
@@ -1333,7 +1317,6 @@ def adaptive_max_pool3d_with_indices(
             output_size,
             return_indices=return_indices,
         )
-    # pyrefly: ignore [bad-argument-type]
     output_size = _list_with_default(output_size, input.size())
     return torch._C._nn.adaptive_max_pool3d(input, output_size)
 
@@ -1392,7 +1375,6 @@ def adaptive_avg_pool2d(input: Tensor, output_size: BroadcastingList2[int]) -> T
     """
     if has_torch_function_unary(input):
         return handle_torch_function(adaptive_avg_pool2d, (input,), input, output_size)
-    # pyrefly: ignore [bad-argument-type]
     _output_size = _list_with_default(output_size, input.size())
     return torch._C._nn.adaptive_avg_pool2d(input, _output_size)
 
@@ -1408,7 +1390,6 @@ def adaptive_avg_pool3d(input: Tensor, output_size: BroadcastingList3[int]) -> T
     """
     if has_torch_function_unary(input):
         return handle_torch_function(adaptive_avg_pool3d, (input,), input, output_size)
-    # pyrefly: ignore [bad-argument-type]
     _output_size = _list_with_default(output_size, input.size())
     return torch._C._nn.adaptive_avg_pool3d(input, _output_size)
 
@@ -1551,7 +1532,7 @@ def dropout2d(
             "exists to provide channel-wise dropout on inputs with 2 spatial dimensions, "
             "a channel dimension, and an optional batch dimension (i.e. 3D or 4D inputs)."
         )
-        warnings.warn(warn_msg, stacklevel=2)
+        warnings.warn(warn_msg)
 
     # TODO: Properly support no-batch-dim inputs. For now, these are NOT supported; passing
     # a 3D input will perform dropout1d behavior instead. This was done historically and the
@@ -1563,8 +1544,7 @@ def dropout2d(
             "1D dropout behavior is desired - input is interpreted as shape (N, C, L), where C "
             "is the channel dim. This behavior will change in a future release to interpret the "
             "input as one without a batch dimension, i.e. shape (C, H, W). To maintain the 1D "
-            "channel-wise dropout behavior, please switch to using dropout1d instead.",
-            stacklevel=2,
+            "channel-wise dropout behavior, please switch to using dropout1d instead."
         )
 
     result = (
@@ -1611,7 +1591,7 @@ def dropout3d(
             "exists to provide channel-wise dropout on inputs with 3 spatial dimensions, "
             "a channel dimension, and an optional batch dimension (i.e. 4D or 5D inputs)."
         )
-        warnings.warn(warn_msg, stacklevel=2)
+        warnings.warn(warn_msg)
 
     is_batched = inp_dim == 5
     if not is_batched:
@@ -2211,7 +2191,7 @@ def gumbel_softmax(
             gumbel_softmax, (logits,), logits, tau=tau, hard=hard, eps=eps, dim=dim
         )
     if eps != 1e-10:
-        warnings.warn("`eps` parameter is deprecated and has no effect.", stacklevel=2)
+        warnings.warn("`eps` parameter is deprecated and has no effect.")
 
     gumbels = (
         -torch.empty_like(logits, memory_format=torch.legacy_contiguous_format)
@@ -2229,7 +2209,7 @@ def gumbel_softmax(
         ).scatter_(dim, index, 1.0)
         ret = y_hard - y_soft.detach() + y_soft
     else:
-        # Reparameterization trick.
+        # Reparametrization trick.
         ret = y_soft
     return ret
 
@@ -2445,7 +2425,6 @@ def _no_grad_embedding_renorm_(
     input: Tensor,
     max_norm: float,
     norm_type: float,
-    # pyrefly: ignore [bad-return]
 ) -> tuple[Tensor, Tensor]:
     torch.embedding_renorm_(weight.detach(), input, max_norm, norm_type)
 
@@ -2613,9 +2592,7 @@ def embedding_bag(
             :attr:`offsets`, if those are not None.
 
         include_last_offset (bool, optional): if ``True``, the size of offsets is equal to the number of bags + 1.
-                                              The last element is the size of the input, or the ending index position
-                                              of the last bag (sequence). This matches the CSR format. Ignored when
-                                              input is 2D. Default ``False``.
+            The last element is the size of the input, or the ending index position of the last bag (sequence).
 
         padding_idx (int, optional): If specified, the entries at :attr:`padding_idx` do not contribute to the
                                      gradient; therefore, the embedding vector at :attr:`padding_idx` is not updated
@@ -2684,8 +2661,7 @@ def embedding_bag(
         warnings.warn(
             "Argument order of nn.functional.embedding_bag was changed. "
             "Usage `embedding_bag(weight, input, ...)` is deprecated, "
-            "and should now be `embedding_bag(input, weight, ...)`.",
-            stacklevel=2,
+            "and should now be `embedding_bag(input, weight, ...)`."
         )
         weight, input = input, weight
 
@@ -2702,7 +2678,6 @@ def embedding_bag(
 
     if not torch.jit.is_scripting() and input.dim() == 2 and input.is_nested:
         include_last_offset = True
-        # pyrefly: ignore [missing-attribute]
         offsets = input.offsets()
         input = input.values().reshape(-1)
         if per_sample_weights is not None:
@@ -2726,7 +2701,7 @@ def embedding_bag(
         offsets = torch.arange(
             0, input.numel(), input.size(1), dtype=input.dtype, device=input.device
         )
-        include_last_offset = False
+
         input = input.reshape(-1)
         if per_sample_weights is not None:
             per_sample_weights = per_sample_weights.reshape(-1)
@@ -2837,11 +2812,7 @@ def batch_norm(
             eps=eps,
         )
     if training:
-        # pyrefly: ignore [bad-argument-type]
         _verify_batch_size(input.size())
-
-    if eps <= 0.0:
-        raise ValueError(f"batch_norm eps must be positive, but got {eps}")
 
     return torch.batch_norm(
         input,
@@ -2896,7 +2867,6 @@ def instance_norm(
             eps=eps,
         )
     if use_input_stats:
-        # pyrefly: ignore [bad-argument-type]
         _verify_spatial_size(input.size())
     return torch.instance_norm(
         input,
@@ -3022,13 +2992,11 @@ def local_response_norm(
     div = input.mul(input)
     if dim == 3:
         div = div.unsqueeze(1)
-        # pyrefly: ignore [bad-argument-type]
         div = pad(div, (0, 0, size // 2, (size - 1) // 2))
         div = avg_pool2d(div, (size, 1), stride=1).squeeze(1)
     else:
         sizes = input.size()
         div = div.view(sizes[0], 1, sizes[1], sizes[2], -1)
-        # pyrefly: ignore [bad-argument-type]
         div = pad(div, (0, 0, 0, 0, size // 2, (size - 1) // 2))
         div = avg_pool3d(div, (size, 1, 1), stride=1).squeeze(1)
         div = div.view(sizes)
@@ -3177,12 +3145,7 @@ def nll_loss(
     if size_average is not None or reduce is not None:
         reduction = _Reduction.legacy_get_string(size_average, reduce)
     return torch._C._nn.nll_loss_nd(
-        input,
-        target,
-        weight,
-        # pyrefly: ignore [bad-argument-type]
-        _Reduction.get_enum(reduction),
-        ignore_index,
+        input, target, weight, _Reduction.get_enum(reduction), ignore_index
     )
 
 
@@ -3249,7 +3212,7 @@ def poisson_nll_loss(
 def gaussian_nll_loss(
     input: Tensor,
     target: Tensor,
-    var: Tensor | float,
+    var: Union[Tensor, float],
     full: bool = False,
     eps: float = 1e-6,
     reduction: str = "mean",
@@ -3303,14 +3266,11 @@ def gaussian_nll_loss(
         if input.size()[:-1] == var.size():
             var = torch.unsqueeze(var, -1)
 
-        # This checks if the var is broadcastable to the input and there is only one mismatched dimension.
+        # This checks if the sizes match up to the final dimension, and the final dimension of var is of size 1.
         # This is also a homoscedastic case.
         # e.g. input.size = (10, 2, 3), var.size = (10, 2, 1)
-        # or  input.size = (4, 3, 32, 32), var.size = (4, 1, 32, 32)
         elif (
-            input.ndim == var.ndim
-            and sum(y for x, y in zip(input.size(), var.size(), strict=True) if x != y)
-            == 1
+            input.size()[:-1] == var.size()[:-1] and var.size(-1) == 1
         ):  # Heteroscedastic case
             pass
 
@@ -3328,7 +3288,6 @@ def gaussian_nll_loss(
         var.clamp_(min=eps)
 
     # Calculate the loss
-    # pyrefly: ignore [unsupported-operation]
     loss = 0.5 * (torch.log(var) + (input - target) ** 2 / var)
     if full:
         loss += 0.5 * math.log(2 * math.pi)
@@ -3400,8 +3359,7 @@ def kl_div(
             warnings.warn(
                 "reduction: 'mean' divides the total loss by both the batch size and the support size."
                 "'batchmean' divides only by the batch size, and aligns with the KL div math definition."
-                "'mean' will be changed to behave the same as 'batchmean' in the next major release.",
-                stacklevel=2,
+                "'mean' will be changed to behave the same as 'batchmean' in the next major release."
             )
 
         # special case for batchmean
@@ -3505,7 +3463,6 @@ def cross_entropy(
         input,
         target,
         weight,
-        # pyrefly: ignore [bad-argument-type]
         _Reduction.get_enum(reduction),
         ignore_index,
         label_smoothing,
@@ -3570,7 +3527,6 @@ def binary_cross_entropy(
         new_size = _infer_size(target.size(), weight.size())
         weight = weight.expand(new_size)
 
-    # pyrefly: ignore [bad-argument-type]
     return torch._C._nn.binary_cross_entropy(input, target, weight, reduction_enum)
 
 
@@ -3685,7 +3641,7 @@ def smooth_l1_loss(
             reduction=reduction,
             beta=beta,
         )
-    if target.size() != input.size():
+    if not (target.size() == input.size()):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -3699,18 +3655,11 @@ def smooth_l1_loss(
 
     if beta == 0.0:
         return torch._C._nn.l1_loss(
-            expanded_input,
-            expanded_target,
-            # pyrefly: ignore [bad-argument-type]
-            _Reduction.get_enum(reduction),
+            expanded_input, expanded_target, _Reduction.get_enum(reduction)
         )
     else:
         return torch._C._nn.smooth_l1_loss(
-            expanded_input,
-            expanded_target,
-            # pyrefly: ignore [bad-argument-type]
-            _Reduction.get_enum(reduction),
-            beta,
+            expanded_input, expanded_target, _Reduction.get_enum(reduction), beta
         )
 
 
@@ -3755,7 +3704,7 @@ def huber_loss(
             weight=weight,
         )
 
-    if target.size() != input.size():
+    if not (target.size() == input.size()):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -3768,11 +3717,7 @@ def huber_loss(
     if weight is None:
         # Use the optimized C++ backend for standard Huber loss
         return torch._C._nn.huber_loss(
-            expanded_input,
-            expanded_target,
-            # pyrefly: ignore [bad-argument-type]
-            _Reduction.get_enum(reduction),
-            delta,
+            expanded_input, expanded_target, _Reduction.get_enum(reduction), delta
         )
     else:
         if weight.size() != input.size():
@@ -3780,11 +3725,7 @@ def huber_loss(
 
         # Calculate the unweighted loss first
         unweighted_loss = torch._C._nn.huber_loss(
-            expanded_input,
-            expanded_target,
-            # pyrefly: ignore [bad-argument-type]
-            _Reduction.get_enum("none"),
-            delta,
+            expanded_input, expanded_target, _Reduction.get_enum("none"), delta
         )
 
         # Apply weight to the unweighted loss
@@ -3840,7 +3781,7 @@ def l1_loss(
             reduce=reduce,
             reduction=reduction,
         )
-    if target.size() != input.size():
+    if not (target.size() == input.size()):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -3871,10 +3812,7 @@ def l1_loss(
             )
     else:
         return torch._C._nn.l1_loss(
-            expanded_input,
-            expanded_target,
-            # pyrefly: ignore [bad-argument-type]
-            _Reduction.get_enum(reduction),
+            expanded_input, expanded_target, _Reduction.get_enum(reduction)
         )
 
 
@@ -3916,7 +3854,7 @@ def mse_loss(
             weight=weight,
         )
 
-    if target.size() != input.size():
+    if not (target.size() == input.size()):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -3949,10 +3887,7 @@ def mse_loss(
             )
     else:
         return torch._C._nn.mse_loss(
-            expanded_input,
-            expanded_target,
-            # pyrefly: ignore [bad-argument-type]
-            _Reduction.get_enum(reduction),
+            expanded_input, expanded_target, _Reduction.get_enum(reduction)
         )
 
 
@@ -4089,7 +4024,6 @@ def multilabel_margin_loss(
         reduction_enum = _Reduction.legacy_get_enum(size_average, reduce)
     else:
         reduction_enum = _Reduction.get_enum(reduction)
-    # pyrefly: ignore [bad-argument-type]
     return torch._C._nn.multilabel_margin_loss(input, target, reduction_enum)
 
 
@@ -4131,7 +4065,6 @@ def soft_margin_loss(
         reduction_enum = _Reduction.legacy_get_enum(size_average, reduce)
     else:
         reduction_enum = _Reduction.get_enum(reduction)
-    # pyrefly: ignore [bad-argument-type]
     return torch._C._nn.soft_margin_loss(input, target, reduction_enum)
 
 
@@ -4296,13 +4229,7 @@ def multi_margin_loss(
             raise ValueError("weight must be one-dimensional")
 
     return torch._C._nn.multi_margin_loss(
-        input,
-        target,
-        p,
-        margin,
-        weight,
-        # pyrefly: ignore [bad-argument-type]
-        reduction_enum,
+        input, target, p, margin, weight, reduction_enum
     )
 
 
@@ -4448,7 +4375,6 @@ def upsample(  # noqa: F811
     scale_factor: Optional[float] = None,
     mode: str = "nearest",
     align_corners: Optional[bool] = None,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:  # noqa: B950
     pass
 
@@ -4460,7 +4386,6 @@ def upsample(  # noqa: F811
     scale_factor: Optional[float] = None,
     mode: str = "nearest",
     align_corners: Optional[bool] = None,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:  # noqa: B950
     pass
 
@@ -4563,7 +4488,6 @@ def interpolate(  # noqa: F811
     align_corners: Optional[bool] = None,
     recompute_scale_factor: Optional[bool] = None,
     antialias: bool = False,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:  # noqa: B950
     pass
 
@@ -4577,7 +4501,6 @@ def interpolate(  # noqa: F811
     align_corners: Optional[bool] = None,
     recompute_scale_factor: Optional[bool] = None,
     antialias: bool = False,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:  # noqa: B950
     pass
 
@@ -4591,7 +4514,6 @@ def interpolate(  # noqa: F811
     align_corners: Optional[bool] = None,
     recompute_scale_factor: Optional[bool] = None,
     antialias: bool = False,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:  # noqa: B950
     pass
 
@@ -4605,7 +4527,6 @@ def interpolate(  # noqa: F811
     align_corners: Optional[bool] = None,
     recompute_scale_factor: Optional[bool] = None,
     antialias: bool = False,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:
     pass
 
@@ -4766,7 +4687,7 @@ def interpolate(  # noqa: F811
         )
 
     # "area" mode always requires an explicit size rather than scale factor.
-    # Reuse the recompute_scale_factor code path.
+    # Re-use the recompute_scale_factor code path.
     if mode == "area" and output_size is None:
         recompute_scale_factor = True
 
@@ -4780,7 +4701,6 @@ def interpolate(  # noqa: F811
                 (
                     torch.floor(
                         (
-                            # pyrefly: ignore [missing-attribute]
                             input.size(i + 2).float()
                             * torch.tensor(scale_factors[i], dtype=torch.float32)
                         ).float()
@@ -4790,7 +4710,7 @@ def interpolate(  # noqa: F811
             ]
         elif torch.jit.is_scripting():
             output_size = [
-                math.floor(float(input.size(i + 2)) * scale_factors[i])
+                int(math.floor(float(input.size(i + 2)) * scale_factors[i]))
                 for i in range(dim)
             ]
         else:
@@ -4805,28 +4725,21 @@ def interpolate(  # noqa: F811
         )
 
     if input.dim() == 3 and mode == "nearest":
-        # pyrefly: ignore [bad-argument-type]
         return torch._C._nn.upsample_nearest1d(input, output_size, scale_factors)
     if input.dim() == 4 and mode == "nearest":
-        # pyrefly: ignore [bad-argument-type]
         return torch._C._nn.upsample_nearest2d(input, output_size, scale_factors)
     if input.dim() == 5 and mode == "nearest":
-        # pyrefly: ignore [bad-argument-type]
         return torch._C._nn.upsample_nearest3d(input, output_size, scale_factors)
 
     if input.dim() == 3 and mode == "nearest-exact":
-        # pyrefly: ignore [bad-argument-type]
         return torch._C._nn._upsample_nearest_exact1d(input, output_size, scale_factors)
     if input.dim() == 4 and mode == "nearest-exact":
-        # pyrefly: ignore [bad-argument-type]
         return torch._C._nn._upsample_nearest_exact2d(input, output_size, scale_factors)
     if input.dim() == 5 and mode == "nearest-exact":
-        # pyrefly: ignore [bad-argument-type]
         return torch._C._nn._upsample_nearest_exact3d(input, output_size, scale_factors)
 
     if input.dim() == 3 and mode == "area":
         assert output_size is not None
-        # pyrefly: ignore [bad-argument-type]
         return adaptive_avg_pool1d(input, output_size)
     if input.dim() == 4 and mode == "area":
         assert output_size is not None
@@ -4838,26 +4751,20 @@ def interpolate(  # noqa: F811
     if input.dim() == 3 and mode == "linear":
         assert align_corners is not None
         return torch._C._nn.upsample_linear1d(
-            input,
-            # pyrefly: ignore [bad-argument-type]
-            output_size,
-            align_corners,
-            scale_factors,
+            input, output_size, align_corners, scale_factors
         )
     if input.dim() == 4 and mode == "bilinear":
         assert align_corners is not None
         if antialias:
             return torch._C._nn._upsample_bilinear2d_aa(
-                input,
-                # pyrefly: ignore [bad-argument-type]
-                output_size,
-                align_corners,
-                scale_factors,
+                input, output_size, align_corners, scale_factors
             )
         # Two levels are necessary to prevent TorchScript from touching
         # are_deterministic_algorithms_enabled.
         if not torch.jit.is_scripting():
-            if not input.is_cpu and torch.are_deterministic_algorithms_enabled():
+            if torch.are_deterministic_algorithms_enabled() and (
+                input.is_cuda or input.is_xpu
+            ):
                 # Use slow decomp whose backward will be in terms of index_put
                 # importlib is required because the import cannot be top level
                 # (cycle) and cannot be nested (TS doesn't support)
@@ -4865,47 +4772,21 @@ def interpolate(  # noqa: F811
                     "torch._decomp.decompositions"
                 )._upsample_linear_vec(input, output_size, align_corners, scale_factors)
         return torch._C._nn.upsample_bilinear2d(
-            input,
-            # pyrefly: ignore [bad-argument-type]
-            output_size,
-            align_corners,
-            scale_factors,
+            input, output_size, align_corners, scale_factors
         )
     if input.dim() == 5 and mode == "trilinear":
         assert align_corners is not None
-        # Two levels are necessary to prevent TorchScript from touching
-        # are_deterministic_algorithms_enabled.
-        if not torch.jit.is_scripting():
-            if not input.is_cpu and torch.are_deterministic_algorithms_enabled():
-                # Use slow decomp whose backward will be in terms of index_put
-                # importlib is required because the import cannot be top level
-                # (cycle) and cannot be nested (TS doesn't support)
-                return importlib.import_module(
-                    "torch._decomp.decompositions"
-                )._upsample_linear_vec(input, output_size, align_corners, scale_factors)
         return torch._C._nn.upsample_trilinear3d(
-            input,
-            # pyrefly: ignore [bad-argument-type]
-            output_size,
-            align_corners,
-            scale_factors,
+            input, output_size, align_corners, scale_factors
         )
     if input.dim() == 4 and mode == "bicubic":
         assert align_corners is not None
         if antialias:
             return torch._C._nn._upsample_bicubic2d_aa(
-                input,
-                # pyrefly: ignore [bad-argument-type]
-                output_size,
-                align_corners,
-                scale_factors,
+                input, output_size, align_corners, scale_factors
             )
         return torch._C._nn.upsample_bicubic2d(
-            input,
-            # pyrefly: ignore [bad-argument-type]
-            output_size,
-            align_corners,
-            scale_factors,
+            input, output_size, align_corners, scale_factors
         )
 
     if input.dim() == 3 and mode == "bilinear":
@@ -4937,7 +4818,6 @@ def upsample_nearest(  # noqa: F811
     input: Tensor,
     size: Optional[int] = None,
     scale_factor: Optional[float] = None,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:
     pass
 
@@ -4947,7 +4827,6 @@ def upsample_nearest(  # noqa: F811
     input: Tensor,
     size: Optional[list[int]] = None,
     scale_factor: Optional[float] = None,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:
     pass
 
@@ -4989,7 +4868,6 @@ def upsample_bilinear(  # noqa: F811
     input: Tensor,
     size: Optional[int] = None,
     scale_factor: Optional[float] = None,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:
     pass
 
@@ -4999,7 +4877,6 @@ def upsample_bilinear(  # noqa: F811
     input: Tensor,
     size: Optional[list[int]] = None,
     scale_factor: Optional[float] = None,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:
     pass
 
@@ -5009,7 +4886,6 @@ def upsample_bilinear(  # noqa: F811
     input: Tensor,
     size: Optional[int] = None,
     scale_factor: Optional[list[float]] = None,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:
     pass
 
@@ -5019,7 +4895,6 @@ def upsample_bilinear(  # noqa: F811
     input: Tensor,
     size: Optional[list[int]] = None,
     scale_factor: Optional[list[float]] = None,
-    # pyrefly: ignore [bad-return]
 ) -> Tensor:
     pass
 
@@ -5032,7 +4907,7 @@ def upsample_bilinear(input, size=None, scale_factor=None):  # noqa: F811
         This is equivalent with
         ``nn.functional.interpolate(..., mode='bilinear', align_corners=True)``.
 
-    Expected inputs are spatial (4 dimensional). Use `upsample_trilinear` for
+    Expected inputs are spatial (4 dimensional). Use `upsample_trilinear` fo
     volumetric (5 dimensional) inputs.
 
     Args:
@@ -5222,8 +5097,7 @@ def grid_sample(
             "Default grid_sample and affine_grid behavior has changed "
             "to align_corners=False since 1.3.0. Please specify "
             "align_corners=True if the old behavior is desired. "
-            "See the documentation of grid_sample for details.",
-            stacklevel=2,
+            "See the documentation of grid_sample for details."
         )
         align_corners = False
 
@@ -5290,8 +5164,7 @@ def affine_grid(
             "Default grid_sample and affine_grid behavior has changed "
             "to align_corners=False since 1.3.0. Please specify "
             "align_corners=True if the old behavior is desired. "
-            "See the documentation of grid_sample for details.",
-            stacklevel=2,
+            "See the documentation of grid_sample for details."
         )
         align_corners = False
 
@@ -5325,8 +5198,7 @@ def affine_grid(
             "Since version 1.3.0, affine_grid behavior has changed "
             "for unit-size grids when align_corners=True. "
             "This is not an intended use case of affine_grid. "
-            "See the documentation of affine_grid for details.",
-            stacklevel=2,
+            "See the documentation of affine_grid for details."
         )
     elif min(size) <= 0:
         raise ValueError(f"Expected non-zero, positive output size. Got {size}")
@@ -5829,7 +5701,6 @@ def _in_projection_packed(
                 .squeeze(-2)
                 .contiguous()
             )
-            # pyrefly: ignore [bad-return]
             return proj[0], proj[1], proj[2]
         else:
             # encoder-decoder attention
@@ -5848,7 +5719,6 @@ def _in_projection_packed(
                 .squeeze(-2)
                 .contiguous()
             )
-            # pyrefly: ignore [bad-return]
             return (q_proj, kv_proj[0], kv_proj[1])
     else:
         w_q, w_k, w_v = w.chunk(3)
@@ -5856,7 +5726,6 @@ def _in_projection_packed(
             b_q = b_k = b_v = None
         else:
             b_q, b_k, b_v = b.chunk(3)
-        # pyrefly: ignore [bad-return]
         return linear(q, w_q, b_q), linear(k, w_k, b_k), linear(v, w_v, b_v)
 
 
@@ -5950,6 +5819,7 @@ scaled_dot_product_attention = _add_docstr(
                 assert attn_mask is None
                 temp_mask = torch.ones(L, S, dtype=torch.bool).tril(diagonal=0)
                 attn_bias.masked_fill_(temp_mask.logical_not(), float("-inf"))
+                attn_bias.to(query.dtype)
 
             if attn_mask is not None:
                 if attn_mask.dtype == torch.bool:
@@ -6170,8 +6040,7 @@ def _canonical_mask(
             if _mask_dtype != other_type:
                 warnings.warn(
                     f"Support for mismatched {mask_name} and {other_name} "
-                    "is deprecated. Use same type for both instead.",
-                    stacklevel=2,
+                    "is deprecated. Use same type for both instead."
                 )
         if not _mask_is_float:
             mask = torch.zeros_like(mask, dtype=target_type).masked_fill_(
@@ -6488,10 +6357,8 @@ def multi_head_attention_forward(
         k = torch.cat([k, bias_k.repeat(1, bsz, 1)])
         v = torch.cat([v, bias_v.repeat(1, bsz, 1)])
         if attn_mask is not None:
-            # pyrefly: ignore [bad-argument-type]
             attn_mask = pad(attn_mask, (0, 1))
         if key_padding_mask is not None:
-            # pyrefly: ignore [bad-argument-type]
             key_padding_mask = pad(key_padding_mask, (0, 1))
     else:
         assert bias_k is None
@@ -6500,10 +6367,8 @@ def multi_head_attention_forward(
     #
     # reshape q, k, v for multihead attention and make them batch first
     #
-    # pyrefly: ignore [no-matching-overload]
     q = q.view(tgt_len, bsz * num_heads, head_dim).transpose(0, 1)
     if static_k is None:
-        # pyrefly: ignore [no-matching-overload]
         k = k.view(k.shape[0], bsz * num_heads, head_dim).transpose(0, 1)
     else:
         # TODO finish disentangling control flow so we don't do in-projections when statics are passed
@@ -6515,7 +6380,6 @@ def multi_head_attention_forward(
         )
         k = static_k
     if static_v is None:
-        # pyrefly: ignore [no-matching-overload]
         v = v.view(v.shape[0], bsz * num_heads, head_dim).transpose(0, 1)
     else:
         # TODO finish disentangling control flow so we don't do in-projections when statics are passed
@@ -6531,20 +6395,14 @@ def multi_head_attention_forward(
     if add_zero_attn:
         zero_attn_shape = (bsz * num_heads, 1, head_dim)
         k = torch.cat(
-            # pyrefly: ignore [no-matching-overload]
-            [k, torch.zeros(zero_attn_shape, dtype=k.dtype, device=k.device)],
-            dim=1,
+            [k, torch.zeros(zero_attn_shape, dtype=k.dtype, device=k.device)], dim=1
         )
         v = torch.cat(
-            # pyrefly: ignore [no-matching-overload]
-            [v, torch.zeros(zero_attn_shape, dtype=v.dtype, device=v.device)],
-            dim=1,
+            [v, torch.zeros(zero_attn_shape, dtype=v.dtype, device=v.device)], dim=1
         )
         if attn_mask is not None:
-            # pyrefly: ignore [bad-argument-type]
             attn_mask = pad(attn_mask, (0, 1))
         if key_padding_mask is not None:
-            # pyrefly: ignore [bad-argument-type]
             key_padding_mask = pad(key_padding_mask, (0, 1))
 
     # update source sequence length after adjustments
@@ -6594,7 +6452,6 @@ def multi_head_attention_forward(
         attn_output = torch.bmm(attn_output_weights, v)
 
         attn_output = (
-            # pyrefly: ignore [no-matching-overload]
             attn_output.transpose(0, 1).contiguous().view(tgt_len * bsz, embed_dim)
         )
         attn_output = linear(attn_output, out_proj_weight, out_proj_bias)
@@ -6621,16 +6478,13 @@ def multi_head_attention_forward(
                 attn_mask = attn_mask.view(bsz, num_heads, -1, src_len)
 
         q = q.view(bsz, num_heads, tgt_len, head_dim)
-        # pyrefly: ignore [no-matching-overload]
         k = k.view(bsz, num_heads, src_len, head_dim)
-        # pyrefly: ignore [no-matching-overload]
         v = v.view(bsz, num_heads, src_len, head_dim)
 
         attn_output = scaled_dot_product_attention(
             q, k, v, attn_mask, dropout_p, is_causal
         )
         attn_output = (
-            # pyrefly: ignore [no-matching-overload]
             attn_output.permute(2, 0, 1, 3).contiguous().view(bsz * tgt_len, embed_dim)
         )
 
@@ -6640,220 +6494,3 @@ def multi_head_attention_forward(
             # squeeze the output if input was unbatched
             attn_output = attn_output.squeeze(1)
         return attn_output, None
-
-
-def grouped_mm(
-    mat_a: Tensor,
-    mat_b: Tensor,
-    *,
-    offs: Optional[Tensor] = None,
-    bias: Optional[Tensor] = None,
-    out_dtype: Optional[torch.dtype] = None,
-) -> Tensor:
-    r"""
-    grouped_mm(mat_a, mat_b, *, offs=None, bias=None, out_dtype=None)
-
-    Computes a grouped matrix multiply that shares weight shapes across experts but
-    allows jagged token counts per expert, which is common in Mixture-of-Experts
-    (MoE) layers. Both ``mat_a`` and ``mat_b`` must be 2D or 3D tensors that already
-    satisfy the physical layout restrictions of grouped GEMM kernels (e.g., row-major
-    ``mat_a`` and column-major ``mat_b`` for FP8 inputs). Inputs are currently
-    expected to be ``torch.bfloat16`` values on CUDA devices with :math:`SM \ge 80`.
-
-    Args:
-        mat_a: Left operand. When 2D, its leading dimension is sliced into groups
-            according to ``offs``. When 3D, its first dimension enumerates the groups
-            directly and ``offs`` must be ``None``.
-        mat_b: Right operand. When both operands are 2D (e.g., MoE weight-gradient
-            updates), the trailing dimension of ``mat_a`` and the leading dimension of
-            ``mat_b`` are partitioned according to the same ``offs`` tensor. For the
-            common forward pass (``out = input @ weight.T``) ``mat_b`` is 3D with
-            shape ``(num_groups, N, K)``.
-        offs: Optional 1D tensor of monotonically increasing ``int32`` offsets that
-            delimit the jagged dimension of any 2D operand. ``offs[i]`` marks the end
-            of group ``i`` and ``offs[-1]`` must be strictly less than the total
-            length of that operand's sliced dimension; elements beyond ``offs[-1]``
-            are ignored.
-        bias: Optional tensor that is added to the grouped outputs. Bias is not
-            jagged and must be broadcastable to the result shape of each group.
-        out_dtype: Optional dtype that controls the accumulation/output dtype.
-            Passing ``torch.float32`` accumulates BF16 inputs in FP32 while keeping
-            the grouped GEMM API non-differentiable.
-
-    Returns:
-        A tensor containing the concatenated results of each per-group GEMM with
-        shape inferred from the operands and ``offs``.
-    """
-
-    return torch._grouped_mm(mat_a, mat_b, offs=offs, bias=bias, out_dtype=out_dtype)
-
-
-def scaled_mm(
-    mat_a: Tensor,
-    mat_b: Tensor,
-    scale_a: Tensor | list[Tensor],
-    scale_recipe_a: ScalingType | list[ScalingType],
-    scale_b: Tensor | list[Tensor],
-    scale_recipe_b: ScalingType | list[ScalingType],
-    swizzle_a: SwizzleType | list[SwizzleType] | None = None,
-    swizzle_b: SwizzleType | list[SwizzleType] | None = None,
-    bias: Optional[Tensor] = None,
-    output_dtype: Optional[torch.dtype] = torch.bfloat16,
-    contraction_dim: list[int] | tuple[int] = (),
-    use_fast_accum: bool = False,
-) -> Tensor:
-    r"""
-    scaled_mm(mat_a, mat_b, scale_a, scale_recipe_a, scale_b, scale_recipe_b, swizzle_a, swizzle_b, bias, output_dtype,
-              contraction_dim, use_fast_accum)
-
-    Applies a scaled matrix-multiply, mm(mat_a, mat_b) where the scaling of mat_a and mat_b are described by
-    scale_recipe_a and scale_recipe_b respectively.
-
-    Args:
-        scale_a: Tensor containing decoding scaling factors for mat_a
-        scale_recipe_a: Enum describing how mat_a has been scaled
-        scale_b: Tensor containing decoding scaling factors for mat_b
-        scale_recipe_b: Enum describing how mat_b has been scaled
-        swizzle_a: Enum describing the swizzling pattern (if any) of scale_a
-        swizzle_b: Enum describing the swizzling pattern (if any) of scale_b
-        bias: optional bias term to be added to the output
-        output_dtype: dtype used for the output tensor
-        contraction_dim: describe which dimensions are :math:`K` in the matmul.
-        use_fast_accum: enable/disable tensor-core fast accumulation (Hopper-GPUs only)
-    """
-
-    def expand_single_value(v: _Any | list[_Any] | None) -> list[_Any]:
-        if v is None:
-            return []
-        elif not isinstance(v, (list)):
-            return [
-                v,
-            ]
-        else:
-            return v
-
-    scale_a = expand_single_value(scale_a)
-    scale_recipe_a = expand_single_value(scale_recipe_a)
-    scale_b = expand_single_value(scale_b)
-    scale_recipe_b = expand_single_value(scale_recipe_b)
-    swizzle_a = expand_single_value(swizzle_a)
-    swizzle_b = expand_single_value(swizzle_b)
-
-    # native_functions has restrictions on what can be defined
-    # & passed through - std::optional<ArrayRef<Tensor>> for instance
-    # *cannot* be passed, but an empty vector (list) can.
-    # So, we need to convert None arguments for lists in python
-    # explicitly into empty lists.
-    def list_or_empty(l: list[_Any] | None) -> list[_Any]:
-        return l if l else []
-
-    def enum_list_as_int_list(l: _Any | list[_Any]) -> list[_Any]:
-        if not isinstance(l, list):
-            l = [
-                l,
-            ]
-        return [li.value for li in l]
-
-    out = torch._scaled_mm_v2(
-        mat_a,
-        mat_b,
-        scale_a,
-        enum_list_as_int_list(scale_recipe_a),
-        enum_list_as_int_list(list_or_empty(swizzle_a)),
-        scale_b,
-        enum_list_as_int_list(scale_recipe_b),
-        enum_list_as_int_list(list_or_empty(swizzle_b)),
-        bias,
-        output_dtype,
-        contraction_dim,
-        use_fast_accum,
-    )
-
-    return out
-
-
-def scaled_grouped_mm(
-    mat_a: Tensor,
-    mat_b: Tensor,
-    scale_a: Tensor | list[Tensor],
-    scale_recipe_a: ScalingType | list[ScalingType],
-    scale_b: Tensor | list[Tensor],
-    scale_recipe_b: ScalingType | list[ScalingType],
-    swizzle_a: SwizzleType | list[SwizzleType] | None = None,
-    swizzle_b: SwizzleType | list[SwizzleType] | None = None,
-    bias: Optional[Tensor] = None,
-    offs: Optional[Tensor] = None,
-    output_dtype: Optional[torch.dtype] = torch.bfloat16,
-    contraction_dim: list[int] | tuple[int] = (),
-    use_fast_accum: bool = False,
-) -> Tensor:
-    r"""
-    scaled_grouped_mm(mat_a, mat_b, scale_a, scale_recipe_a, scale_b, scale_recipe_b, swizzle_a, swizzle_b, bias, offs,
-              output_dtype, use_fast_accum)
-
-    Applies a grouped scaled matrix-multiply, grouped_mm(mat_a, mat_b) where the scaling of mat_a and mat_b are described by
-    scale_recipe_a and scale_recipe_b respectively.
-
-    Args:
-        scale_a: Tensor containing decoding scaling factors for mat_a
-        scale_recipe_a: Enum describing how mat_a has been scaled
-        scale_b: Tensor containing decoding scaling factors for mat_b
-        scale_recipe_b: Enum describing how mat_b has been scaled
-        swizzle_a: Enum describing the swizzling pattern (if any) of scale_a
-        swizzle_b: Enum describing the swizzling pattern (if any) of scale_b
-        bias: optional bias term to be added to the output
-        offs: optional offsets into the source tensors denoting group start indices
-        output_dtype: dtype used for the output tensor
-        contraction_dim: describe which dimensions are :math:`K` in the matmul.
-        use_fast_accum: enable/disable tensor-core fast accumulation (Hopper-GPUs only)
-    """
-
-    def expand_single_value(v: _Any | list[_Any] | None) -> list[_Any]:
-        if v is None:
-            return []
-        elif not isinstance(v, (list)):
-            return [
-                v,
-            ]
-        else:
-            return v
-
-    scale_a = expand_single_value(scale_a)
-    scale_recipe_a = expand_single_value(scale_recipe_a)
-    scale_b = expand_single_value(scale_b)
-    scale_recipe_b = expand_single_value(scale_recipe_b)
-    swizzle_a = expand_single_value(swizzle_a)
-    swizzle_b = expand_single_value(swizzle_b)
-
-    # native_functions has restrictions on what can be defined
-    # & passed through - std::optional<ArrayRef<Tensor>> for instance
-    # *cannot* be passed, but an empty vector (list) can.
-    # So, we need to convert None arguments for lists in python
-    # explicitly into empty lists.
-    def list_or_empty(l: list[_Any] | None) -> list[_Any]:
-        return l if l else []
-
-    def enum_list_as_int_list(l: _Any | list[_Any]) -> list[_Any]:
-        if not isinstance(l, list):
-            l = [
-                l,
-            ]
-        return [li.value for li in l]
-
-    out = torch._scaled_grouped_mm_v2(
-        mat_a,
-        mat_b,
-        scale_a,
-        enum_list_as_int_list(scale_recipe_a),
-        enum_list_as_int_list(list_or_empty(swizzle_a)),
-        scale_b,
-        enum_list_as_int_list(scale_recipe_b),
-        enum_list_as_int_list(list_or_empty(swizzle_b)),
-        offs,
-        bias,
-        output_dtype,
-        contraction_dim,
-        use_fast_accum,
-    )
-
-    return out

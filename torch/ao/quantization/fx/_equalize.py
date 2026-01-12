@@ -2,7 +2,7 @@
 import operator
 import warnings
 from collections import namedtuple
-from typing import Any
+from typing import Any, Optional
 
 import torch
 import torch.ao.nn.intrinsic as nni
@@ -90,7 +90,7 @@ class _InputEqualizationObserver(nn.Module):
         self.equalization_shape: list[int] = []
 
     def forward(self, x_orig):
-        if x_orig.ndim < 2 or x_orig.ndim > 5:
+        if not (x_orig.ndim >= 2 and x_orig.ndim <= 5):
             raise ValueError(
                 "InputEqualizationObserver only supports Linear and Conv layers"
             )
@@ -121,8 +121,7 @@ class _InputEqualizationObserver(nn.Module):
         ):
             warnings.warn(
                 "Must call calculate_equalization_scale before calling calculate_scaled_minmax. "
-                + "Will not scale the next quantization observer.",
-                stacklevel=2,
+                + "Will not scale the next quantization observer."
             )
             return None, None
 
@@ -191,7 +190,7 @@ class _WeightEqualizationObserver(nn.Module):
         self.equalization_scale = torch.tensor(1)
 
     def forward(self, w_orig):
-        if w_orig.ndim < 2 or w_orig.ndim > 5:
+        if not (w_orig.ndim >= 2 and w_orig.ndim <= 5):
             raise ValueError(
                 "InputEqualizationObserver only supports Linear and Conv layers"
             )
@@ -227,12 +226,11 @@ def calculate_equalization_scale(
     ):
         warnings.warn(
             "Must run observer before calling calculate_equalization_scale. "
-            + "Returning default equalization scale torch.tensor(1).",
-            stacklevel=2,
+            + "Returning default equalization scale torch.tensor(1)."
         )
         return torch.tensor(1)
 
-    if min_inputs.shape != min_weights.shape:
+    if not (min_inputs.shape == min_weights.shape):
         raise ValueError(
             "Input and Weight must have the same column dimension. "
             + f"Found {min_inputs.shape} and {min_weights.shape} shapes instead."
@@ -248,7 +246,6 @@ def calculate_equalization_scale(
 
 
 class EqualizationQConfig(
-    # pyrefly: ignore [invalid-inheritance]
     namedtuple("EqualizationQConfig", ["input_activation", "weight"])
 ):
     """
@@ -340,7 +337,7 @@ def is_equalization_observer(observer: nn.Module) -> bool:
 
 def get_op_node_and_weight_eq_obs(
     input_eq_obs_node: Node, model: GraphModule, modules: dict[str, nn.Module]
-) -> tuple[Node | None, _WeightEqualizationObserver | None]:
+) -> tuple[Optional[Node], Optional[_WeightEqualizationObserver]]:
     """Gets the following weight equalization observer. There should always
     exist a weight equalization observer after an input equalization observer.
 
@@ -350,50 +347,35 @@ def get_op_node_and_weight_eq_obs(
 
     # Find the op node that comes directly after the input equalization observer
     op_node = None
-    for user in input_eq_obs_node.users:
+    for user in input_eq_obs_node.users.keys():
         if node_supports_equalization(user, modules):
             op_node = user
             break
 
-    if op_node is None:
-        raise AssertionError(
-            "Expected an operation node after the input equalization observer"
-        )
+    assert op_node is not None
     if op_node.op == "call_module":
         # If the op_node is a nn.Linear layer, then it must have a
         # WeightEqualizationObserver configuration
         maybe_equalization_node_name_to_config = _get_observed_graph_module_attr(
             model, "equalization_node_name_to_qconfig"
         )
-        if maybe_equalization_node_name_to_config is None:
-            raise AssertionError(
-                "Expected 'equalization_node_name_to_qconfig' attribute in observed graph module"
-            )
+        assert maybe_equalization_node_name_to_config is not None
         equalization_node_name_to_qconfig: dict[str, Any] = (
             maybe_equalization_node_name_to_config  # type: ignore[assignment]
         )
-        if equalization_node_name_to_qconfig.get(op_node.name, None) is None:
-            raise AssertionError(
-                f"No equalization qconfig found for op node {op_node.name}"
-            )
+        assert equalization_node_name_to_qconfig.get(op_node.name, None) is not None
         weight_eq_obs = equalization_node_name_to_qconfig.get(  # type: ignore[union-attr]
             op_node.name, None
         ).weight()
 
-        if not isinstance(weight_eq_obs, _WeightEqualizationObserver):
-            raise AssertionError(
-                "Expected weight equalization observer to be a _WeightEqualizationObserver"
-            )
+        assert isinstance(weight_eq_obs, _WeightEqualizationObserver)
         return op_node, weight_eq_obs
 
     elif op_node.op == "call_function":
         weight_node = maybe_get_weight_eq_obs_node(op_node, modules)
         if weight_node is not None:
             weight_eq_obs = modules[str(weight_node.target)]
-            if not isinstance(weight_eq_obs, _WeightEqualizationObserver):
-                raise AssertionError(
-                    "Expected weight equalization observer to be a _WeightEqualizationObserver"
-                )
+            assert isinstance(weight_eq_obs, _WeightEqualizationObserver)
             return op_node, weight_eq_obs
 
     return None, None
@@ -401,28 +383,25 @@ def get_op_node_and_weight_eq_obs(
 
 def maybe_get_weight_eq_obs_node(
     op_node: Node, modules: dict[str, nn.Module]
-) -> Node | None:
+) -> Optional[Node]:
     """Gets the weight equalization observer node if it exists."""
-    if op_node.op != "call_function":
-        raise AssertionError(
-            "maybe_get_weight_eq_obs_node expects a call_function op_node"
-        )
+    assert op_node.op == "call_function"
     for node_arg in op_node.args:
         if node_arg_is_weight(op_node, node_arg):
-            if (
+            assert (
                 isinstance(node_arg, Node)
                 and node_arg.op == "call_module"
                 and isinstance(
                     modules[str(node_arg.target)], _WeightEqualizationObserver
                 )
-            ):
-                return node_arg
+            )
+            return node_arg
     return None
 
 
 def maybe_get_next_input_eq_obs(
     node: Node, modules: dict[str, nn.Module]
-) -> _InputEqualizationObserver | None:
+) -> Optional[_InputEqualizationObserver]:
     """Gets the following input equalization observer if it exists.
 
     For example, in the case of connecting linear layers:
@@ -440,8 +419,7 @@ def maybe_get_next_input_eq_obs(
     the following equalization observer for linear2.
     """
 
-    if not node_supports_equalization(node, modules):
-        raise AssertionError("Node does not support equalization")
+    assert node_supports_equalization(node, modules)
 
     # Locate the following nn.ReLU or F.relu node if it exists
     maybe_relu_node = maybe_get_next_module(node, modules, nn.ReLU)
@@ -467,16 +445,13 @@ def maybe_get_next_input_eq_obs(
         return None
 
     maybe_eq_obs = modules[str(maybe_eq_obs_node)]
-    if not isinstance(maybe_eq_obs, _InputEqualizationObserver):
-        raise AssertionError(
-            "Expected the following equalization observer to be an _InputEqualizationObserver"
-        )
+    assert isinstance(maybe_eq_obs, _InputEqualizationObserver)
     return maybe_eq_obs
 
 
 def maybe_get_next_equalization_scale(
     node: Node, modules: dict[str, nn.Module]
-) -> torch.Tensor | None:
+) -> Optional[torch.Tensor]:
     """If the next next node is an InputEqualizationObserver then we want to
     return its equalization scale, else we return 1
 
@@ -485,7 +460,6 @@ def maybe_get_next_equalization_scale(
     In this case, the node given is linear1 and we want to locate the InputEqObs.
     """
     next_inp_eq_obs = maybe_get_next_input_eq_obs(node, modules)
-    # pyrefly: ignore [invalid-argument]
     if next_inp_eq_obs:
         if (
             next_inp_eq_obs.equalization_scale.nelement() == 1
@@ -502,16 +476,10 @@ def scale_input_observer(node: Node, modules: dict[str, nn.Module]) -> None:
     equalization observer
     """
     input_eq_obs = modules[str(node.target)]
-    if not isinstance(input_eq_obs, _InputEqualizationObserver):
-        raise AssertionError(
-            "Expected the module at node.target to be an _InputEqualizationObserver"
-        )
+    assert isinstance(input_eq_obs, _InputEqualizationObserver)
 
     input_quant_obs_node = node.args[0]
-    if not isinstance(input_quant_obs_node, Node):
-        raise AssertionError(
-            "Expected the input quantization observer node to be a Node"
-        )
+    assert isinstance(input_quant_obs_node, Node)
 
     input_quant_obs = modules[str(input_quant_obs_node.target)]
     if not isinstance(input_quant_obs, ObserverBase):
@@ -528,7 +496,7 @@ def scale_weight_node(
     node: Node,
     modules: dict[str, nn.Module],
     equalization_scale: torch.Tensor,
-    next_equalization_scale: torch.Tensor | None,
+    next_equalization_scale: Optional[torch.Tensor],
 ) -> None:
     """Scale the weights for input-weight equalization by multiplying the
     weight by 1/equalization_scale and next_equalization_scale
@@ -546,19 +514,14 @@ def scale_weight_node(
         op_module = modules[str(node.target)][0]  # type: ignore[index]
     else:
         op_module = modules[str(node.target)]
-    if not (
-        nn_module_supports_equalization(op_module)
-        or custom_module_supports_equalization(op_module)
-    ):
-        raise AssertionError(
-            "Expected operation module to support equalization (nn or custom)"
-        )
+    assert nn_module_supports_equalization(
+        op_module
+    ) or custom_module_supports_equalization(op_module)
 
     # Scale the weights for input-weight equalization
     # If the following layer needs to be equalized then we will multiply its scale
     weight = op_module.weight
-    if not isinstance(weight, torch.Tensor):
-        raise AssertionError("Expected op_module.weight to be a torch.Tensor")
+    assert isinstance(weight, torch.Tensor)
 
     # Scale the weights by the reciprocal of the equalization scale
     # Reshape the equalization scale so that we can multiply it to the weight along axis=1
@@ -580,8 +543,7 @@ def scale_weight_node(
     bias = op_module.bias
     if bias is None:
         return
-    if not isinstance(bias, torch.Tensor):
-        raise AssertionError("Expected op_module.bias to be a torch.Tensor")
+    assert isinstance(bias, torch.Tensor)
 
     # Reshape the equalization scale so that we can multiply it element-wise to the bias
     next_equalization_scale_reshaped = reshape_scale(next_equalization_scale, 0, bias)
@@ -594,7 +556,7 @@ def scale_weight_functional(
     model: GraphModule,
     modules: dict[str, nn.Module],
     equalization_scale: torch.Tensor,
-    next_equalization_scale: torch.Tensor | None,
+    next_equalization_scale: Optional[torch.Tensor],
 ) -> None:
     """Scales the weight value for functional layers"""
     if equalization_scale is None:
@@ -615,20 +577,15 @@ def scale_weight_functional(
     weight_quant_obs_node = weight_eq_obs_node.args[0]
     if weight_quant_obs_node is None:
         return
-    if not (
-        isinstance(weight_quant_obs_node, Node)
-        and isinstance(modules[str(weight_quant_obs_node.target)], ObserverBase)
-    ):
-        raise AssertionError(
-            "Expected weight_quant_obs_node to be a Node whose module is an ObserverBase"
-        )
+    assert isinstance(weight_quant_obs_node, Node) and isinstance(
+        modules[str(weight_quant_obs_node.target)], ObserverBase
+    )
 
     # Get the get_attr(weight) node
     weight_node = weight_quant_obs_node.args[0]
     if weight_node is None:
         return
-    if not (isinstance(weight_node, Node) and weight_node.op == "get_attr"):
-        raise AssertionError("Expected weight node to be a 'get_attr' Node")
+    assert isinstance(weight_node, Node) and weight_node.op == "get_attr"
 
     weight_parent_name, weight_name = _parent_name(weight_node.target)
     weight = getattr(modules[weight_parent_name], weight_name)
@@ -651,8 +608,7 @@ def scale_weight_functional(
     scaled_weight = torch.mul(scaled_weight, next_equalization_scale_reshaped)
 
     setattr(modules[weight_parent_name], weight_name, scaled_weight)
-    if not torch.allclose(model.get_buffer(str(weight_node.target)), scaled_weight):
-        raise AssertionError("Model buffer for weight does not match the scaled weight")
+    assert torch.allclose(model.get_buffer(str(weight_node.target)), scaled_weight)
 
     # Multiply the bias element wise by the next equalization scale
     bias_node = None
@@ -684,14 +640,10 @@ def clear_weight_quant_obs_node(op_node: Node, modules: dict[str, nn.Module]) ->
     weight_quant_obs_node = weight_eq_obs_node.args[0]
     if weight_quant_obs_node is None:
         return
-    if not isinstance(weight_quant_obs_node, Node):
-        raise AssertionError("Expected weight_quant_obs_node to be a Node")
+    assert isinstance(weight_quant_obs_node, Node)
 
     weight_quant_obs = modules[str(weight_quant_obs_node.target)]
-    if not isinstance(modules[str(weight_quant_obs_node.target)], ObserverBase):
-        raise AssertionError(
-            "Expected the module at weight_quant_obs_node to be an ObserverBase"
-        )
+    assert isinstance(modules[str(weight_quant_obs_node.target)], ObserverBase)
     weight_quant_obs.reset_min_max_vals()  # type: ignore[operator]
 
 
@@ -726,10 +678,7 @@ def update_obs_for_equalization(
             modules[node.target], _InputEqualizationObserver
         ):
             input_eq_obs = modules[node.target]
-            if not isinstance(input_eq_obs, _InputEqualizationObserver):
-                raise AssertionError(
-                    "Expected module at node.target to be an _InputEqualizationObserver"
-                )
+            assert isinstance(input_eq_obs, _InputEqualizationObserver)
             op_node, weight_eq_obs = get_op_node_and_weight_eq_obs(node, model, modules)
 
             if op_node is None or weight_eq_obs is None:
@@ -740,10 +689,7 @@ def update_obs_for_equalization(
                 # been created
                 if fused_module_supports_equalization(modules[str(op_node.target)]):
                     module = modules[str(op_node.target)][0]  # type: ignore[index]
-                    if not nn_module_supports_equalization(module):
-                        raise AssertionError(
-                            "Expected fused module to support equalization"
-                        )
+                    assert nn_module_supports_equalization(module)
                     weight_eq_obs(module.weight)
                 else:
                     weight_eq_obs(modules[str(op_node.target)].weight)
@@ -860,10 +806,7 @@ def convert_eq_obs(
 
         elif weight_eq_obs_dict.get(node.name, None) is not None:
             weight_eq_obs = weight_eq_obs_dict.get(node.name)
-            if not isinstance(weight_eq_obs, _WeightEqualizationObserver):
-                raise AssertionError(
-                    "Expected weight equalization observer to be a _WeightEqualizationObserver"
-                )
+            assert isinstance(weight_eq_obs, _WeightEqualizationObserver)
             equalization_scale = weight_eq_obs.equalization_scale
 
             if (
@@ -878,18 +821,13 @@ def convert_eq_obs(
             # Scale the weight nodes
             if node.op == "call_module":
                 scale_weight_node(
-                    node,
-                    modules,
-                    # pyrefly: ignore [bad-argument-type]
-                    equalization_scale,
-                    maybe_next_equalization_scale,
+                    node, modules, equalization_scale, maybe_next_equalization_scale
                 )
             elif node.op == "call_function":
                 scale_weight_functional(
                     node,
                     model,
                     modules,
-                    # pyrefly: ignore [bad-argument-type]
                     equalization_scale,
                     maybe_next_equalization_scale,
                 )
@@ -897,12 +835,9 @@ def convert_eq_obs(
                 weight_eq_obs_node = maybe_get_weight_eq_obs_node(node, modules)
                 if weight_eq_obs_node is None:
                     return
-                if not isinstance(
+                assert isinstance(
                     modules[str(weight_eq_obs_node.target)], _WeightEqualizationObserver
-                ):
-                    raise AssertionError(
-                        "Expected weight equalization observer to be a _WeightEqualizationObserver"
-                    )
+                )
 
                 # Clear the quantization observer's min/max values so that they
                 # can get updated later based on the new scale values

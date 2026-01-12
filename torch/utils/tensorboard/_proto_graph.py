@@ -1,13 +1,11 @@
-import torch
-
-from collections.abc import Sequence
+# mypy: allow-untyped-defs
+from typing import Optional
 from tensorboard.compat.proto.node_def_pb2 import NodeDef
 from tensorboard.compat.proto.attr_value_pb2 import AttrValue
 from tensorboard.compat.proto.tensor_shape_pb2 import TensorShapeProto
 
 
-# pyrefly: ignore [not-a-type]
-def attr_value_proto(dtype: object, shape: Sequence[int] | None, s: str | None) -> dict[str, AttrValue]:
+def attr_value_proto(dtype, shape, s):
     """Create a dict of objects matching a NodeDef's attr field.
 
     Follows https://github.com/tensorflow/tensorboard/blob/master/tensorboard/compat/proto/attr_value.proto
@@ -19,30 +17,27 @@ def attr_value_proto(dtype: object, shape: Sequence[int] | None, s: str | None) 
         attr["attr"] = AttrValue(s=s.encode(encoding="utf_8"))
     if shape is not None:
         shapeproto = tensor_shape_proto(shape)
-        # pyrefly: ignore [missing-attribute]
         attr["_output_shapes"] = AttrValue(list=AttrValue.ListValue(shape=[shapeproto]))
     return attr
 
 
-# pyrefly: ignore [not-a-type]
-def tensor_shape_proto(outputsize: Sequence[int]) -> TensorShapeProto:
+def tensor_shape_proto(outputsize):
     """Create an object matching a tensor_shape field.
 
     Follows https://github.com/tensorflow/tensorboard/blob/master/tensorboard/compat/proto/tensor_shape.proto .
     """
-    # pyrefly: ignore [missing-attribute]
     return TensorShapeProto(dim=[TensorShapeProto.Dim(size=d) for d in outputsize])
 
 
 def node_proto(
-    name: str,
-    op: str = "UnSpecified",
-    input: list[str] | str | None = None,
-    dtype: torch.dtype | None = None,
-    shape: tuple[int, ...] | None = None,
-    outputsize: Sequence[int] | None = None,
-    attributes: str = "",
-) -> NodeDef:  # pyrefly: ignore [not-a-type]
+    name,
+    op="UnSpecified",
+    input=None,
+    dtype=None,
+    shape: Optional[tuple] = None,
+    outputsize=None,
+    attributes="",
+):
     """Create an object matching a NodeDef.
 
     Follows https://github.com/tensorflow/tensorboard/blob/master/tensorboard/compat/proto/node_def.proto .

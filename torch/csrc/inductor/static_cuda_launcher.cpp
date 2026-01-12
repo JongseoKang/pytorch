@@ -369,7 +369,7 @@ PyObject* launch_kernel(PyObject* self, PyObject* args) {
   // Parse the fixed arguments and the format string
   if (!PyArg_ParseTuple(
           args,
-          "KiiiiisOK",
+          "KiiiiisOl",
           &func_ptr,
           &gridX,
           &gridY,

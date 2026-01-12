@@ -26,7 +26,6 @@ of module state.
 import functools
 import inspect
 import itertools
-import re
 import types
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING
@@ -34,7 +33,12 @@ from typing import TYPE_CHECKING
 import torch.nn
 
 from .. import graph_break_hints, trace_rules, variables
-from ..exc import raise_observed_exception, unimplemented, UnspecializeRestartAnalysis
+from ..exc import (
+    raise_observed_exception,
+    unimplemented_v2,
+    UnspecializeRestartAnalysis,
+    Unsupported,
+)
 from ..guards import GuardBuilder, install_guard
 from ..mutation_guard import GenerationTracker
 from ..source import (
@@ -57,12 +61,11 @@ from ..utils import (
     nnmodule_has_hooks,
     object_has_getattribute,
     proxy_args_kwargs,
-    raise_args_mismatch,
     set_example_value,
     unpatched_nn_module_call,
     unpatched_nn_module_call_impl,
 )
-from .base import raise_type_error_exc, typestr, ValueMutationNew, VariableTracker
+from .base import typestr, ValueMutationNew, VariableTracker
 from .functions import invoke_and_store_as_constant
 from .lazy import LazyVariableTracker
 from .lists import SliceVariable
@@ -71,8 +74,6 @@ from .user_defined import UserDefinedObjectVariable
 
 if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslator
-
-    from .constant import ConstantVariable
 
 
 def initialize_lazy_module(tx: "InstructionTranslator", mod, args, kwargs):
@@ -100,28 +101,12 @@ def initialize_lazy_module(tx: "InstructionTranslator", mod, args, kwargs):
         proxy_args, proxy_kwargs = proxy_args_kwargs(args, kwargs)
         fake_args = [convert_to_fake(arg) for arg in proxy_args]
         fake_kwargs = {k: convert_to_fake(v) for k, v in proxy_kwargs.items()}
-        try:
-            mod._infer_parameters(mod, fake_args, fake_kwargs)
-        except AttributeError as e:
-            # Re-raise with the original error message from the AttributeError
-            raise_observed_exception(
-                AttributeError,
-                tx,
-                msg=str(e)
-                if str(e)
-                else "AttributeError during lazy module initialization",
-            )
+        mod._infer_parameters(mod, fake_args, fake_kwargs)
 
 
 @contextmanager
 def record_nn_module_stack(module_key: str, source, tx, mod: torch.nn.Module):
     fully_qualified_name = source.name()
-    # Remove redundant namings
-    fully_qualified_name = re.sub(
-        r"\._(?:modules|parameters|buffers)\[(['\"])([^'\"\]]+)\1\]",
-        r".\2",
-        fully_qualified_name,
-    )
     num_calls = tx.num_calls.get(fully_qualified_name, 0)
     module_key = f"{module_key}@{num_calls}" if num_calls > 0 else module_key
     try:
@@ -232,7 +217,7 @@ class NNModuleVariable(VariableTracker):
 
     def call_obj_hasattr(
         self, tx: "InstructionTranslator", name: str
-    ) -> "ConstantVariable":
+    ) -> "VariableTracker":
         mod = tx.output.get_submodule(self.module_key)
         result = hasattr(mod, name)
         install_guard(
@@ -260,7 +245,7 @@ class NNModuleVariable(VariableTracker):
         base = tx.output.get_submodule(self.module_key)
 
         if object_has_getattribute(base):
-            unimplemented(
+            unimplemented_v2(
                 gb_type="Custom __getattribute__ in nn.Module dict key check",
                 context=f"has_key_in_generic_dict {self} {key}",
                 explanation="Dynamo does not support checking key existence "
@@ -282,7 +267,7 @@ class NNModuleVariable(VariableTracker):
     def _custom_getattr_fallback(self, base, tx, name, obj_source):
         """Check for a __getattr__ and handle it specially if it is implemented"""
         if object_has_getattribute(base):
-            unimplemented(
+            unimplemented_v2(
                 gb_type="Custom __getattribute__ in nn.Module attribute access",
                 context=f"var_getattr {self} {name}",
                 explanation="Dynamo does not support checking key existence "
@@ -299,7 +284,7 @@ class NNModuleVariable(VariableTracker):
             return None
 
         if not isinstance(getattr_fn, types.FunctionType):
-            unimplemented(
+            unimplemented_v2(
                 gb_type="torch.nn.Module with a non-function custom __getattr__",
                 context=f"var_getattr {self} {name}",
                 explanation=(
@@ -333,7 +318,7 @@ class NNModuleVariable(VariableTracker):
             all_class_attribute_names.update(x.__dict__.keys())
 
         if not self.source:
-            unimplemented(
+            unimplemented_v2(
                 gb_type="getattr with no source",
                 context=f"var_getattr {self} {name}",
                 explanation="Dynamo does not know how to access an attribute "
@@ -372,7 +357,6 @@ class NNModuleVariable(VariableTracker):
                 raise_observed_exception(
                     AttributeError,
                     tx,
-                    msg=f"'{type(base).__name__}' object has no attribute '{name}'",
                 )
 
         if name == "forward":
@@ -420,7 +404,7 @@ class NNModuleVariable(VariableTracker):
                 # Support possibly common cases of class members
                 return VariableTracker.build(tx, subobj, NNModuleSource(source))
             else:
-                unimplemented(
+                unimplemented_v2(
                     gb_type="Unsupported nn.Module attribute type",
                     context=f"nn.Module subclass: {typestr(base)}, name: {name}, attribute type: {typestr(subobj)}",
                     explanation=f"Dynamo does not support tracing nn.Module attributes of type `{typestr(subobj)}`",
@@ -460,13 +444,7 @@ class NNModuleVariable(VariableTracker):
                 assert not is_lazy, (
                     "Expected lazy sequential isn't a valid combination?"
                 )
-                if kwargs:
-                    raise_args_mismatch(
-                        tx,
-                        "torch.nn.Module.Sequential",
-                        "0 kwargs",
-                        f"{len(kwargs)} kwargs",
-                    )
+                assert not kwargs
                 (arg,) = args
                 # TODO: Use named_children when it supports remove_duplicate=False.
                 for child_name, submod in mod._modules.items():
@@ -504,11 +482,6 @@ class NNModuleVariable(VariableTracker):
                 tx.output.is_root_tracer()
                 and mod.__module__.startswith(("torch.nn.", "torch.ao."))
                 and mod.__module__ != "torch.nn.utils.parametrize"
-                # this basically means we are using the new strict export tracer which wraps the
-                # user callable, so we shouldn't directly proxy in the fx graph
-                and not isinstance(
-                    mod, torch.ao.quantization.pt2e.export_utils._WrapperModule
-                )
             ):
                 if nnmodule_has_hooks(
                     mod, check_forward_hooks=True, check_backward_hooks=True
@@ -610,16 +583,8 @@ class NNModuleVariable(VariableTracker):
             return ConstantVariable.create(True)
 
         if name == "_get_item_by_idx":
-            if not args[1].is_python_constant():
-                raise_type_error_exc(
-                    tx,
-                    f"``nn.Module`` {module}'s call method {name} requires a constant index argument",
-                )
-            if not isinstance(args[0], TupleVariable):
-                raise_type_error_exc(
-                    tx,
-                    f"``nn.Module`` {module}'s call method {name} requires a tuple as first argument",
-                )
+            assert args[1].is_python_constant()
+            assert isinstance(args[0], TupleVariable)
             mod_var = args[0].items[args[1].value]
             if isinstance(mod_var, UnspecializedNNModuleVariable):
                 return mod_var
@@ -641,7 +606,7 @@ class NNModuleVariable(VariableTracker):
             if not all(
                 x.is_python_constant() for x in itertools.chain(args, kwargs.values())
             ):
-                unimplemented(
+                unimplemented_v2(
                     gb_type="non-const argument in nn.Module method",
                     context=f"call_method: {self} {name} {args} {kwargs}",
                     explanation="Dynamo does not support calling "
@@ -697,13 +662,7 @@ class NNModuleVariable(VariableTracker):
 
         if name == "named_children":
             tx.output.guard_on_key_order.add(AttrSource(self.source, "_modules"))
-            if args or kwargs:
-                raise_args_mismatch(
-                    tx,
-                    name,
-                    "0 args and 0 kwargs",
-                    f"{len(args)} args and {len(kwargs)} kwargs",
-                )
+            assert not (args or kwargs)
             result = []
             for name, submod in module.named_children():
                 result.append(named_embed(name, submod))
@@ -734,13 +693,7 @@ class NNModuleVariable(VariableTracker):
             return ListIteratorVariable(result, mutation_type=ValueMutationNew())
         elif name == "children":
             tx.output.guard_on_key_order.add(AttrSource(self.source, "_modules"))
-            if args or kwargs:
-                raise_args_mismatch(
-                    tx,
-                    name,
-                    "0 args and 0 kwargs",
-                    f"{len(args)} args and {len(kwargs)} kwargs",
-                )
+            assert not (args or kwargs)
             return wrap_values(module.named_children())
         elif name == "modules":
             tx.output.guard_on_key_order.add(AttrSource(self.source, "_modules"))
@@ -752,51 +705,23 @@ class NNModuleVariable(VariableTracker):
             tx.output.guard_on_key_order.add(AttrSource(self.source, "_buffers"))
             return wrap_values(module.named_buffers(**get_kwargs("recurse")))
         elif name == "keys":
-            if args or kwargs:
-                raise_args_mismatch(
-                    tx,
-                    name,
-                    "0 args and 0 kwargs",
-                    f"{len(args)} args and {len(kwargs)} kwargs",
-                )
+            assert not (args or kwargs)
             result = []
-            for name in module:
+            for name in module.keys():
                 result.append(ConstantVariable.create(name))
             return ListIteratorVariable(result, mutation_type=ValueMutationNew())
         elif name == "values":
-            if args or kwargs:
-                raise_args_mismatch(
-                    tx,
-                    name,
-                    "0 args and 0 kwargs",
-                    f"{len(args)} args and {len(kwargs)} kwargs",
-                )
+            assert not (args or kwargs)
             return wrap_values(module.items())
         elif name == "items":
-            if args or kwargs:
-                raise_args_mismatch(
-                    tx,
-                    name,
-                    "0 args and 0 kwargs",
-                    f"{len(args)} args and {len(kwargs)} kwargs",
-                )
+            assert not (args or kwargs)
             result = []
             for name, submod in module.items():
                 result.append(named_embed(name, submod))
             return ListIteratorVariable(result, mutation_type=ValueMutationNew())
         elif name == "__len__":
-            if args or kwargs:
-                raise_args_mismatch(
-                    tx,
-                    name,
-                    "0 args and 0 kwargs",
-                    f"{len(args)} args and {len(kwargs)} kwargs",
-                )
+            assert not (args or kwargs)
             return ConstantVariable.create(len(module))
-        elif name == "__iter__":
-            return ListIteratorVariable(
-                self.unpack_var_sequence(tx), mutation_type=ValueMutationNew()
-            )
         elif (
             name == "__contains__"
             and isinstance(module, (torch.nn.ModuleDict, torch.nn.ParameterDict))
@@ -807,13 +732,7 @@ class NNModuleVariable(VariableTracker):
                 args[0].as_python_constant() in module._modules
             )
         elif name == "__getitem__":
-            if kwargs or len(args) != 1:
-                raise_args_mismatch(
-                    tx,
-                    name,
-                    "1 args and 0 kwargs",
-                    f"{len(args)} args and {len(kwargs)} kwargs",
-                )
+            assert not kwargs and len(args) == 1
             builtin_supported = (
                 torch.nn.ModuleDict.__getitem__,
                 torch.nn.ModuleList.__getitem__,
@@ -823,19 +742,9 @@ class NNModuleVariable(VariableTracker):
             )
 
             if type(module).__getitem__ not in builtin_supported:
-                if not (
-                    isinstance(args[0], variables.ConstantVariable)
-                    and isinstance(args[0].as_python_constant(), (str, int))
-                ):
-                    unimplemented(
-                        gb_type="Invalid or non-const argument in nn.Module __getitem__",
-                        context=f"call_method: {self} {name} {args} {kwargs}",
-                        explanation="Dynamo does not support calling "
-                        f"method `{name}` of ``nn.Module`` {module} with a non-constant or non-(str, int) key.",
-                        hints=[
-                            "Use constant arguments of type str or int for __getitem__"
-                        ],
-                    )
+                assert isinstance(args[0], variables.ConstantVariable), typestr(args[0])
+                key = args[0].as_python_constant()
+                assert isinstance(key, (str, int))
                 fn = getattr(module, name).__func__
 
                 assert isinstance(fn, types.FunctionType)
@@ -890,7 +799,7 @@ class NNModuleVariable(VariableTracker):
             elif args[0].is_python_constant():
                 key = args[0].as_python_constant()
             else:
-                unimplemented(
+                unimplemented_v2(
                     gb_type="Unsupported key type for nn.Module.__getitem__",
                     context=f"call_method: {self} {name} {args} {kwargs}",
                     explanation="Dynamo does not support getitem on "
@@ -957,14 +866,9 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
 
     def __init__(self, value, **kwargs) -> None:
         if type(value) is torch.jit._script.RecursiveScriptModule:
-            unimplemented(
-                gb_type="UnspecializedNNModuleVariable wrapped around ScriptModules unsupported",
-                context=str(value),
-                explanation="ScriptModules aren't supported in UnspecializedNNModuleVariable"
-                " because their .forward function isn't a static member of their type.",
-                hints=[
-                    *graph_break_hints.DIFFICULT,
-                ],
+            raise Unsupported(
+                "ScriptModules aren't supported in UnspecializedNNModuleVariable"
+                " because their .forward function isn't a static member of their type"
             )
         if "value_type" in kwargs:
             lazy_value_to_become = getattr(kwargs["value_type"], "cls_to_become", None)
@@ -999,11 +903,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
     @functools.cache
     def _nn_module_method_ids():
         # Allow __setattr__ to fall through to base class handler
-        supported = {
-            torch.nn.Module.__setattr__,
-            torch.nn.Module.__init__,
-            torch.nn.Module.__delattr__,
-        }
+        supported = {torch.nn.Module.__setattr__, torch.nn.Module.__init__}
         return {
             id(x.__code__)
             for x in torch.nn.Module.__dict__.values()
@@ -1025,7 +925,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
             # will not reflect the mutations. So, trace through the `__iter__`
             # function to reflect any tracked mutations.
             return tx.inline_user_function_return(
-                VariableTracker.build(tx, fn),
+                variables.UserFunctionVariable(fn),
                 [
                     self,
                 ],
@@ -1047,7 +947,10 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 self.value_type = mod.cls_to_become
             initialize_lazy_module(tx, mod, args, kwargs)
 
-        if not isinstance(mod, torch.fx.GraphModule):
+        if (
+            not isinstance(mod, torch.fx.GraphModule)
+            and mod.__call__.__func__ is not unpatched_nn_module_call
+        ):
             name = "__call__"
             fn = getattr(self.value_type, name)
         else:
@@ -1080,7 +983,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                     fn = self.value_type.forward
 
         if self.source:
-            source = self.get_source_by_walking_mro(name)
+            source = AttrSource(AttrSource(self.source, "__class__"), name)
         else:
             source = None
 
@@ -1094,17 +997,9 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
             else nullcontext()
         )
         with ctx:
-            if not isinstance(fn, (types.FunctionType, torch.jit.ScriptFunction)):
-                fn_vt = VariableTracker.build(tx, fn, source=source)
-                return fn_vt.call_function(tx, [self] + list(args), kwargs)
-            else:
-                # Ideally we would have just used VariableTracker.build(tx, fn,
-                # source=source) but that introduces guard on the
-                # `forward.__code__` object. Given that we already guard on the
-                # forward not present in generic dict, we dont need this guard.
-                return variables.UserFunctionVariable(fn, source=source).call_function(
-                    tx, [self] + list(args), kwargs
-                )
+            return variables.UserFunctionVariable(fn, source=source).call_function(
+                tx, [self] + list(args), kwargs
+            )
 
     def call_method(
         self,
@@ -1116,12 +1011,13 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
         if name in ["_call_impl", "_wrapped_call_impl"]:
             fn = getattr(self.value_type, name)
             if self.source:
-                source = self.get_source_by_walking_mro(name)
+                source = AttrSource(AttrSource(self.source, "__class__"), name)
             else:
                 source = None
 
-            fn_vt = VariableTracker.build(tx, fn, source=source)
-            return fn_vt.call_function(tx, [self] + list(args), kwargs)
+            return variables.UserFunctionVariable(fn, source=source).call_function(
+                tx, [self] + list(args), kwargs
+            )
 
         if name not in getattr(self.value, "__dict__", {}):
             try:
@@ -1130,15 +1026,20 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 method = None
 
             if isinstance(method, staticmethod):
-                source = AttrSource(self.get_source_by_walking_mro(name), "__func__")
-                fn_vt = VariableTracker.build(tx, method.__func__, source=source)
-                return fn_vt.call_function(tx, args, kwargs)
+                source = AttrSource(
+                    AttrSource(AttrSource(self.source, "__class__"), name), "__func__"
+                )
+                return tx.inline_user_function_return(
+                    variables.UserFunctionVariable(method.__func__, source=source),
+                    args,
+                    kwargs,
+                )
 
             if (
                 hasattr(method, "__code__")
                 and id(method.__code__) in self._nn_module_method_ids()
             ):
-                unimplemented(
+                unimplemented_v2(
                     gb_type="UnspecializedNNModuleVariable missing method",
                     context=f"call_method: {self} {name} {args} {kwargs}",
                     explanation=f"Dynamo does not support tracing method {name} of nn.Module {self.value}",
@@ -1186,14 +1087,16 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                     # Handle submodules
                     self.is_state_mutated = True
 
-            if (
-                method is torch.nn.Module.__setattr__
-                and isinstance(args[1], variables.DeletedVariable)
-            ) or method is torch.nn.Module.__delattr__:
+            if method is torch.nn.Module.__setattr__ and isinstance(
+                args[1], variables.DeletedVariable
+            ):
                 # Trace through __delattr__ to track mutations on the module
                 # members like `_modules``.
-                fn_vt = VariableTracker.build(tx, torch.nn.Module.__delattr__)
-                return fn_vt.call_function(tx, [self, args[0]], kwargs)
+                return tx.inline_user_function_return(
+                    variables.UserFunctionVariable(torch.nn.Module.__delattr__),
+                    [self, args[0]],
+                    kwargs,
+                )
 
         return super().call_method(tx, name, args, kwargs)
 
@@ -1278,11 +1181,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
         if out is None:
             out = self.getattr_helper(tx, "_buffers", name_vt)
         if out is None:
-            raise_observed_exception(
-                AttributeError,
-                tx,
-                msg=f"'{type(self.value).__name__}' object has no attribute '{name}'",
-            )
+            raise_observed_exception(AttributeError, tx)
         return out
 
 
@@ -1309,7 +1208,7 @@ class FSDPManagedNNModuleVariable(UnspecializedNNModuleVariable):
     """
 
     def __init__(self, value, **kwargs) -> None:
-        source = kwargs.get("source")
+        source = kwargs.get("source", None)
         assert source is not None, (
             "FSDPManagedNNModule depends on having an accurate source to control guarding."
         )

@@ -1,8 +1,7 @@
 # mypy: allow-untyped-defs
 import functools
 import itertools as it
-from typing import Any
-from collections.abc import Callable
+from typing import Any, Callable, Optional, Union
 
 import torch
 
@@ -25,11 +24,11 @@ class FuzzedParameter:
     def __init__(
         self,
         name: str,
-        minval: int | float | None = None,
-        maxval: int | float | None = None,
-        distribution: str | dict[Any, float] | None = None,
+        minval: Optional[Union[int, float]] = None,
+        maxval: Optional[Union[int, float]] = None,
+        distribution: Optional[Union[str, dict[Any, float]]] = None,
         strict: bool = False,
-    ) -> None:
+    ):
         """
         Args:
             name:
@@ -93,17 +92,12 @@ class FuzzedParameter:
 
     def _check_distribution(self, distribution):
         if not isinstance(distribution, dict):
-            if distribution not in _DISTRIBUTIONS:
-                raise AssertionError(f"Unknown distribution: {distribution}")
+            assert distribution in _DISTRIBUTIONS
         else:
-            if any(i < 0 for i in distribution.values()):
-                raise AssertionError("Probabilities cannot be negative")
-            if not abs(sum(distribution.values()) - 1) > 1e-5:
-                raise AssertionError("Distribution is not normalized")
-            if self._minval is not None:
-                raise AssertionError("When passing a custom distribution, 'minval' must be None")
-            if self._maxval is not None:
-                raise AssertionError("When passing a custom distribution, 'maxval' must be None")
+            assert not any(i < 0 for i in distribution.values()), "Probabilities cannot be negative"
+            assert abs(sum(distribution.values()) - 1) <= 1e-5, "Distribution is not normalized"
+            assert self._minval is None
+            assert self._maxval is None
 
         return distribution
 
@@ -159,10 +153,10 @@ class ParameterAlias:
 
     Chains of alias' are allowed, but may not contain cycles.
     """
-    def __init__(self, alias_to) -> None:
+    def __init__(self, alias_to):
         self.alias_to = alias_to
 
-    def __repr__(self) -> str:
+    def __repr__(self):
         return f"ParameterAlias[alias_to: {self.alias_to}]"
 
 
@@ -188,18 +182,18 @@ class FuzzedTensor:
     def __init__(
         self,
         name: str,
-        size: tuple[str | int, ...],
-        steps: tuple[str | int, ...] | None = None,
+        size: tuple[Union[str, int], ...],
+        steps: Optional[tuple[Union[str, int], ...]] = None,
         probability_contiguous: float = 0.5,
-        min_elements: int | None = None,
-        max_elements: int | None = None,
-        max_allocation_bytes: int | None = None,
-        dim_parameter: str | None = None,
-        roll_parameter: str | None = None,
+        min_elements: Optional[int] = None,
+        max_elements: Optional[int] = None,
+        max_allocation_bytes: Optional[int] = None,
+        dim_parameter: Optional[str] = None,
+        roll_parameter: Optional[str] = None,
         dtype=torch.float32,
         cuda=False,
-        tensor_constructor: Callable | None = None
-    ) -> None:
+        tensor_constructor: Optional[Callable] = None
+    ):
         """
         Args:
             name:
@@ -295,7 +289,7 @@ class FuzzedTensor:
             raw_tensor = raw_tensor.permute(tuple(order)).contiguous()
             raw_tensor = raw_tensor.permute(tuple(np.argsort(order)))
 
-        slices = [slice(0, size * step, step) for size, step in zip(size, steps, strict=True)]
+        slices = [slice(0, size * step, step) for size, step in zip(size, steps)]
         tensor = raw_tensor[tuple(slices)]
 
         properties = {
@@ -326,15 +320,14 @@ class FuzzedTensor:
 
         size = resolve(self._size, dim)
         steps = resolve(self._steps or (), dim)
-        allocation_size = tuple(size_i * step_i for size_i, step_i in zip(size, steps, strict=True))
+        allocation_size = tuple(size_i * step_i for size_i, step_i in zip(size, steps))
         return size, steps, allocation_size
 
-    def satisfies_constraints(self, params) -> bool:
+    def satisfies_constraints(self, params):
         size, _, allocation_size = self._get_size_and_steps(params)
         # Product is computed in Python to avoid integer overflow.
         num_elements = prod(size)
-        if num_elements < 0:
-            raise AssertionError("Computed number of elements is negative")
+        assert num_elements >= 0
 
         allocation_bytes = prod(allocation_size, base=dtype_size(self._dtype))
 
@@ -353,11 +346,11 @@ class FuzzedTensor:
 class Fuzzer:
     def __init__(
         self,
-        parameters: list[FuzzedParameter | list[FuzzedParameter]],
-        tensors: list[FuzzedTensor | list[FuzzedTensor]],
-        constraints: list[Callable] | None = None,
-        seed: int | None = None
-    ) -> None:
+        parameters: list[Union[FuzzedParameter, list[FuzzedParameter]]],
+        tensors: list[Union[FuzzedTensor, list[FuzzedTensor]]],
+        constraints: Optional[list[Callable]] = None,
+        seed: Optional[int] = None
+    ):
         """
         Args:
             parameters:
@@ -422,9 +415,9 @@ class Fuzzer:
         return self._rejections / self._total_generated
 
     def _generate(self, state):
-        strict_params: dict[str, float | int | ParameterAlias] = {}
+        strict_params: dict[str, Union[float, int, ParameterAlias]] = {}
         for _ in range(1000):
-            candidate_params: dict[str, float | int | ParameterAlias] = {}
+            candidate_params: dict[str, Union[float, int, ParameterAlias]] = {}
             for p in self._parameters:
                 if p.strict:
                     if p.name in strict_params:

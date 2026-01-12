@@ -98,8 +98,10 @@ class OpKernel {
  public:
   explicit OpKernel(
       const Node* node,
-      OpKernelKind kind = OpKernelKind::kInterpreterFallbackKernel)
-      : node_(node), kind_(kind) {
+      std::optional<c10::Device> device = std::nullopt,
+      torch::nativert::OpKernelKind kind =
+          torch::nativert::OpKernelKind::kInterpreterFallbackKernel)
+      : node_(node), device_(device), kind_(kind) {
     VLOG(1) << "Initializing kernel for node: " << *node_;
   }
 
@@ -108,17 +110,17 @@ class OpKernel {
   }
   void compute(ExecutionFrame& executionFrame) const;
 
-  OpKernelKind kind() const {
+  torch::nativert::OpKernelKind kind() const {
     return kind_;
   }
 
   bool hasPrimKernel() const {
-    return kind() == OpKernelKind::kPrimKernel;
+    return kind() == torch::nativert::OpKernelKind::kPrimKernel;
   }
 
   bool hasStaticDispatch() const {
-    return kind() == OpKernelKind::kStaticDispatchKernel ||
-        kind() == OpKernelKind::kNativeStaticDispatchKernel;
+    return kind() == torch::nativert::OpKernelKind::kStaticDispatchKernel ||
+        kind() == torch::nativert::OpKernelKind::kNativeStaticDispatchKernel;
   }
 
   size_t numInputs() const {
@@ -149,9 +151,10 @@ class OpKernel {
   virtual void computeInternal(ExecutionFrame& executionFrame) const = 0;
 
   const Node* node_;
+  std::optional<c10::Device> device_;
   const static bool blockingEnabled_;
   // this should be set in the ctor!
-  const OpKernelKind kind_;
+  const torch::nativert::OpKernelKind kind_;
 };
 
 } // namespace torch::nativert

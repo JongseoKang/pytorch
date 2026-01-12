@@ -102,9 +102,8 @@ def sample_inputs_masked_reduction(op_info, device, dtype, requires_grad, **kwar
         for mask in _generate_masked_op_mask(
             sample_input.input.shape, device, **kwargs
         ):
-            sample_input_args, sample_input_kwargs = (
-                sample_input.args,
-                dict(mask=mask, **sample_input.kwargs),
+            sample_input_args, sample_input_kwargs = sample_input.args, dict(
+                mask=mask, **sample_input.kwargs
             )
             yield SampleInput(
                 sample_input.input.detach().requires_grad_(requires_grad),
@@ -225,9 +224,8 @@ def sample_inputs_masked_norm(op_info, device, dtype, requires_grad, **kwargs):
             op_info, device, dtype, requires_grad, **kwargs
         ):
             sample_input_args, sample_input_kwargs = (
-                (ord,) + sample_input.args,
-                sample_input.kwargs.copy(),
-            )
+                ord,
+            ) + sample_input.args, sample_input.kwargs.copy()
             yield SampleInput(
                 sample_input.input.clone().requires_grad_(requires_grad),
                 args=sample_input_args,
@@ -278,9 +276,8 @@ def sample_inputs_masked_std_var(op_info, device, dtype, requires_grad, **kwargs
             for mask in _generate_masked_op_mask(
                 sample_input.input.shape, device, **kwargs
             ):
-                sample_input_args, sample_input_kwargs = (
-                    sample_input.args,
-                    dict(mask=mask, **sample_input.kwargs),
+                sample_input_args, sample_input_kwargs = sample_input.args, dict(
+                    mask=mask, **sample_input.kwargs
                 )
                 yield SampleInput(
                     sample_input.input.detach().requires_grad_(requires_grad),
@@ -365,11 +362,10 @@ def sample_inputs_masked_cumops(op_info, device, dtype, requires_grad, **kwargs)
         for mask in _generate_masked_op_mask(
             sample_input.input.shape, device, **kwargs
         ):
-            if type(mask) is not torch.Tensor:
+            if type(mask) != torch.Tensor:
                 continue
-            sample_input_args, sample_input_kwargs = (
-                sample_input.args,
-                dict(mask=mask, **sample_input.kwargs),
+            sample_input_args, sample_input_kwargs = sample_input.args, dict(
+                mask=mask, **sample_input.kwargs
             )
             if "keepdim" in sample_input_kwargs:
                 sample_input_kwargs.pop("keepdim")
@@ -402,9 +398,9 @@ def sample_inputs_masked_logaddexp(op_info, device, dtype, requires_grad, **kwar
         make_tensor, dtype=dtype, device=device, requires_grad=requires_grad
     )
     for shape, input_masks, other_masks in zip(
-        shapes, input_mask_lists, other_mask_lists, strict=True
+        shapes, input_mask_lists, other_mask_lists
     ):
-        for input_mask, other_mask in zip(input_masks, other_masks, strict=True):
+        for input_mask, other_mask in zip(input_masks, other_masks):
             yield SampleInput(
                 make_arg(shape),
                 make_arg(shape),

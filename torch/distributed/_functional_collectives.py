@@ -19,17 +19,22 @@ except ImportError:
     from torch.utils._pytree import tree_map_only  # type: ignore[no-redef]
 
 
-try:
-    from torch.compiler import is_dynamo_compiling as is_torchdynamo_compiling
-except Exception:
-    warnings.warn(
-        "Unable to import torchdynamo util `is_torchdynamo_compiling`, so won't support torchdynamo correctly",
-        stacklevel=2,
-    )
+if torch._running_with_deploy():
 
-    def is_torchdynamo_compiling():  # type: ignore[misc]
+    def is_torchdynamo_compiling():
+        """Can't import torchdynamo in torchdeploy builds currently."""
         return False
-        return False
+
+else:
+    try:
+        from torch.compiler import is_dynamo_compiling as is_torchdynamo_compiling
+    except Exception:
+        warnings.warn(
+            "Unable to import torchdynamo util `is_torchdynamo_compiling`, so won't support torchdynamo correctly"
+        )
+
+        def is_torchdynamo_compiling():
+            return False
 
 
 """
@@ -194,8 +199,7 @@ def all_gather_tensor(
     :: N.B. If you pass a PG or a 1D list to perform a MPMD collective, the compiler won't be able to recover
     that information and perform collective algebraic optimization. Use other forms of input for that.
     """
-    if not self.is_contiguous():
-        raise AssertionError("Tensor must be contiguous for all_gather_tensor")
+    assert self.is_contiguous()
     group_name = _resolve_group_name(group, tag)
     group_size = c10d._get_group_size_by_name(group_name)
     tensor = torch.ops._c10d_functional.all_gather_into_tensor(
@@ -270,10 +274,9 @@ def reduce_scatter_tensor(
     group_name = _resolve_group_name(group, tag)
     group_size = c10d._get_group_size_by_name(group_name)
 
-    if self.size(scatter_dim) % group_size != 0:
-        raise AssertionError(
-            f"input dimension 0 ({self.size(0)} must be a multiple of group_size {group_size})"
-        )
+    assert self.size(scatter_dim) % group_size == 0, (
+        f"input dimension 0 ({self.size(0)} must be a multiple of group_size {group_size})"
+    )
     if scatter_dim != 0:
         tensor_list = torch.chunk(self, group_size, dim=scatter_dim)
         self = torch.cat(tensor_list)
@@ -310,10 +313,9 @@ def reduce_scatter_tensor_autograd(
     group_name = _resolve_group_name(group, tag)
     group_size = c10d._get_group_size_by_name(group_name)
 
-    if self.size(scatter_dim) % group_size != 0:
-        raise AssertionError(
-            f"input dimension 0 ({self.size(0)} must be a multiple of group_size {group_size}"
-        )
+    assert self.size(scatter_dim) % group_size == 0, (
+        f"input dimension 0 ({self.size(0)} must be a multiple of group_size {group_size}"
+    )
     if scatter_dim != 0:
         tensor_list = torch.chunk(self, group_size, dim=scatter_dim)
         self = torch.cat(tensor_list)
@@ -410,15 +412,11 @@ def reduce_scatter_tensor_coalesced(
     group_name = _resolve_group_name(group, tag)
     group_size = c10d._get_group_size_by_name(group_name)
 
-    if len(scatter_dim) != len(inputs):
-        raise AssertionError(
-            f"Length of scatter_dim ({len(scatter_dim)}) must equal length of inputs ({len(inputs)})"
-        )
+    assert len(scatter_dim) == len(inputs)
     for idx, (dim, tensor) in enumerate(zip(scatter_dim, inputs)):
-        if tensor.size(dim) % group_size != 0:
-            raise AssertionError(
-                f"input dimension {dim} ({tensor.size(dim)} must be a multiple of group_size {group_size} for tensor at index {idx}"
-            )
+        assert tensor.size(dim) % group_size == 0, (
+            f"input dimension {dim} ({tensor.size(dim)} must be a multiple of group_size {group_size} for tensor at index {idx}"
+        )
         if dim != 0:
             tensor_list = torch.chunk(tensor, group_size, dim=dim)
             inputs[idx] = torch.cat(tensor_list)
@@ -436,8 +434,7 @@ def reduce_scatter_tensor_coalesced(
 # This is a bit unsafe: it checks if the first argument in the schema reports as a non-mutable alias.
 # Today, this maps 1:1 with "aten ops that are views".
 def _is_view_op(tgt):
-    if not isinstance(tgt, torch._ops.OpOverload):
-        raise AssertionError(f"Expected torch._ops.OpOverload, got {type(tgt)}")
+    assert isinstance(tgt, torch._ops.OpOverload)
     # Don't apply the view optimization to any `CompositeImplicitAutograd` ops.
     # See issue: https://github.com/pytorch/pytorch/issues/133421
     if torch._C._dispatch_has_kernel_for_dispatch_key(
@@ -474,25 +471,20 @@ def all_to_all_single(
     that information and perform collective algebraic optimization. Use other forms of input for that.
     """
     if output_split_sizes is not None:
-        if not all(
+        assert all(
             isinstance(size, (int, torch.SymInt)) for size in output_split_sizes
-        ):
-            raise AssertionError(
-                f"All output_split_sizes must be int or SymInt, got {output_split_sizes}"
-            )
+        ), output_split_sizes
     if input_split_sizes is not None:
-        if not all(isinstance(size, (int, torch.SymInt)) for size in input_split_sizes):
-            raise AssertionError(
-                f"All input_split_sizes must be int or SymInt, got {input_split_sizes}"
-            )
+        assert all(
+            isinstance(size, (int, torch.SymInt)) for size in input_split_sizes
+        ), input_split_sizes
     group_name = _resolve_group_name(group, tag)
     group_size = c10d._get_group_size_by_name(group_name)
     if output_split_sizes is None or input_split_sizes is None:
-        if not (output_split_sizes is None and input_split_sizes is None):
-            raise AssertionError(
-                "output_split_sizes and input_split_sizes must either be "
-                "specified together or both set to None"
-            )
+        assert output_split_sizes is None and input_split_sizes is None, (
+            "output_split_sizes and input_split_sizes must either be "
+            "specified together or both set to None"
+        )
         output_split_sizes = [self.shape[0] // group_size] * group_size
         input_split_sizes = output_split_sizes
     tensor = torch.ops._c10d_functional.all_to_all_single(  # type: ignore[attr-defined]
@@ -515,26 +507,21 @@ def all_to_all_single_autograd(
     Same as all_to_all_single but supports autograd.
     """
     if output_split_sizes is not None:
-        if not all(
+        assert all(
             isinstance(size, (int, torch.SymInt)) for size in output_split_sizes
-        ):
-            raise AssertionError(
-                f"All output_split_sizes must be int or SymInt, got {output_split_sizes}"
-            )
+        ), output_split_sizes
     if input_split_sizes is not None:
-        if not all(isinstance(size, (int, torch.SymInt)) for size in input_split_sizes):
-            raise AssertionError(
-                f"All input_split_sizes must be int or SymInt, got {input_split_sizes}"
-            )
+        assert all(
+            isinstance(size, (int, torch.SymInt)) for size in input_split_sizes
+        ), input_split_sizes
 
     group_name = _resolve_group_name(group, tag)
     group_size = c10d._get_group_size_by_name(group_name)
     if output_split_sizes is None or input_split_sizes is None:
-        if not (output_split_sizes is None and input_split_sizes is None):
-            raise AssertionError(
-                "output_split_sizes and input_split_sizes must either be "
-                "specified together or both set to None"
-            )
+        assert output_split_sizes is None and input_split_sizes is None, (
+            "output_split_sizes and input_split_sizes must either be "
+            "specified together or both set to None"
+        )
         output_split_sizes = [self.shape[0] // group_size] * group_size
         input_split_sizes = output_split_sizes
     tensor = torch.ops._c10d_functional_autograd.all_to_all_single(  # type: ignore[attr-defined]
@@ -617,10 +604,7 @@ class AsyncCollectiveTensor(torch.Tensor):
 
     @staticmethod
     def __tensor_unflatten__(inner_tensors, meta, outer_size, outer_stride):
-        if meta is not None:
-            raise AssertionError(
-                "meta must be None for AsyncCollectiveTensor unflatten"
-            )
+        assert meta is None
         elem = inner_tensors["elem"]
         return AsyncCollectiveTensor(elem)
 
@@ -652,10 +636,9 @@ class AsyncCollectiveTensor(torch.Tensor):
 
     @classmethod
     def __torch_dispatch__(cls, func, types, args=(), kwargs=None):  # type: ignore[override]
-        if func is torch.ops.aten.view.default:
+        if func == torch.ops.aten.view.default:
             # Fast handle aten.view as a lot of view related op goes to aten.view
             # eventually, this avoids pytree slowdown
-            # pyrefly: ignore [index-error]
             res = func(args[0].elem, args[1])
             wrapper_res = AsyncCollectiveTensor(res)
             return wrapper_res
@@ -670,10 +653,7 @@ class AsyncCollectiveTensor(torch.Tensor):
 
         def wrap(e: torch.Tensor):
             # wait_tensor is idepotent and will do stream sync only once
-            if isinstance(e, AsyncCollectiveTensor):
-                raise AssertionError(
-                    "Cannot wrap an AsyncCollectiveTensor inside another AsyncCollectiveTensor"
-                )
+            assert not isinstance(e, AsyncCollectiveTensor)
             res = AsyncCollectiveTensor(e)
             return res
 
@@ -747,10 +727,9 @@ def _expand_group(group: RANK_TYPES, tag: str = "") -> tuple[str, list[int], int
         group_size = len(rankset)
         tag = tag or c10d._get_group_tag(group)
     elif isinstance(group, DeviceMesh):
-        if group.ndim != 1:
-            raise AssertionError(
-                "Only 1D mesh is supported, pass in (DeviceMesh, int) together if mesh > 1D"
-            )
+        assert group.ndim == 1, (
+            "Only 1D mesh is supported, pass in (DeviceMesh, int) together if mesh > 1D"
+        )
         # TODO: it should run collective in the whole mesh instead of dim 0
         pg = group.get_group()
         rankset = dist.get_process_group_ranks(pg)
@@ -789,10 +768,9 @@ def _resolve_group_name(group: RANK_TYPES, tag: str = "") -> str:
     elif isinstance(group, str):
         return group
     elif isinstance(group, DeviceMesh):
-        if group.ndim != 1:
-            raise AssertionError(
-                "Only 1D mesh is supported, pass in (DeviceMesh, int) together if mesh > 1D"
-            )
+        assert group.ndim == 1, (
+            "Only 1D mesh is supported, pass in (DeviceMesh, int) together if mesh > 1D"
+        )
         return group._dim_group_names[0]
     elif isinstance(group, tuple):
         if (
@@ -814,7 +792,6 @@ def _resolve_group_name(group: RANK_TYPES, tag: str = "") -> str:
                 FutureWarning,
                 stacklevel=3,
             )
-        # pyrefly: ignore [redundant-cast]
         return c10d._resolve_group_name_by_ranks_and_tag(cast(list[int], group), tag)
     else:
         raise ValueError(f"Unsupported group type: {type(group)}, {group}")
@@ -843,11 +820,6 @@ def _are_we_tracing() -> bool:
         return True
     # If fake mode is turned on, we are almost definitely compiling/tracing.
     if torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.FAKE) is not None:
-        return True
-    # See Note [enable_python_dispatcher in dynamo]
-    if torch._C._dispatch_tls_is_dispatch_key_included(
-        torch._C.DispatchKey.PythonDispatcher
-    ):
         return True
     return get_proxy_mode() is not None
 
@@ -898,18 +870,14 @@ def allow_inflight_collective_as_graph_input_ctx(value: bool = True):
         )
 
 
-def _make_all_gather_out_tensor(input, group_size):
-    out_size = list(input.size())
-    if len(out_size) == 0:
-        out_size.append(group_size)
-    else:
-        out_size[0] *= group_size
-    out_tensor = input.new_empty(out_size)
-    return out_tensor
-
-
 def _all_gather_into_tensor_coalesced_meta(self, tag, rankset, group_size):
-    return [_make_all_gather_out_tensor(t, group_size) for t in self]
+    def mk_out_tensor(shard):
+        out_size = list(shard.size())
+        out_size[0] *= group_size
+        out_tensor = shard.new_empty(out_size)
+        return out_tensor
+
+    return [mk_out_tensor(t) for t in self]
 
 
 # We now register meta kernels to deal with tracing
@@ -926,7 +894,9 @@ def _wait_tensor_meta(self, *args):
 
 
 def _all_gather_into_tensor_meta(shard, tag, rankset, group_size):
-    return _make_all_gather_out_tensor(shard, group_size)
+    out_size = list(shard.size())
+    out_size[0] *= group_size
+    return shard.new_empty(out_size)
 
 
 def _reduce_scatter_tensor_meta(input, reduce_op, tag, rankset, group_size):
@@ -973,18 +943,22 @@ def _all_to_all_single_meta(
         return input.new_empty(input.size())
     else:
         for s in output_split_sizes:
-            torch._check(s >= 0)
+            torch._check_is_size(s)
         out_size = list(input.size())
         out_size[0] = sum(output_split_sizes)
         return input.new_empty(out_size)
 
 
 def _all_gather_into_tensor_out_native_meta(input, group_size, group_name, *, out):
-    return _make_all_gather_out_tensor(input, group_size)
+    shape = list(input.size())
+    shape[0] *= group_size
+    return input.new_empty(shape)
 
 
 def _all_gather_into_tensor_native_meta(input, group_size, group_name):
-    return _make_all_gather_out_tensor(input, group_size)
+    shape = list(input.size())
+    shape[0] *= group_size
+    return input.new_empty(shape)
 
 
 def _all_gather_into_tensor_coalesced_native_meta(inputs, group_size, group_name):
@@ -1009,58 +983,66 @@ def _reduce_scatter_tensor_coalesced_native_meta(
     ]
 
 
-# Library MUST be defined at module scope or it doesn't work
-lib_impl = torch.library.Library("_c10d_functional", "IMPL")
-lib_impl.impl("all_reduce", _all_reduce_meta, "Meta")
-lib_impl.impl("all_reduce_", _all_reduce__meta, "Meta")
-lib_impl.impl("all_reduce_coalesced", _all_reduce_coalesced_meta, "Meta")
-lib_impl.impl("all_reduce_coalesced_", _all_reduce_coalesced__meta, "Meta")
-lib_impl.impl("wait_tensor", _wait_tensor_meta, "Meta")
-lib_impl.impl(
-    "all_gather_into_tensor_out", _all_gather_into_tensor_out_native_meta, "Meta"
-)
-lib_impl.impl("all_gather_into_tensor", _all_gather_into_tensor_native_meta, "Meta")
-lib_impl.impl(
-    "all_gather_into_tensor_coalesced",
-    _all_gather_into_tensor_coalesced_native_meta,
-    "Meta",
-)
-lib_impl.impl("reduce_scatter_tensor", _reduce_scatter_tensor_native_meta, "Meta")
-lib_impl.impl(
-    "reduce_scatter_tensor_coalesced",
-    _reduce_scatter_tensor_coalesced_native_meta,
-    "Meta",
-)
-lib_impl.impl("all_to_all_single", _all_to_all_single_meta, "Meta")
-lib_impl.impl("broadcast", _broadcast_meta, "Meta")
-lib_impl.impl("broadcast_", _broadcast__meta, "Meta")
+if not torch._running_with_deploy():
+    # Library MUST be defined at module scope or it doesn't work
+    # Creating a "DEF" Library always crashes torch::deploy so we create our
+    # Library instances here guarded against running inside it
+    lib_impl = torch.library.Library("_c10d_functional", "IMPL")
+    lib_impl.impl("all_reduce", _all_reduce_meta, "Meta")
+    lib_impl.impl("all_reduce_", _all_reduce__meta, "Meta")
+    lib_impl.impl("all_reduce_coalesced", _all_reduce_coalesced_meta, "Meta")
+    lib_impl.impl("all_reduce_coalesced_", _all_reduce_coalesced__meta, "Meta")
+    lib_impl.impl("wait_tensor", _wait_tensor_meta, "Meta")
+    lib_impl.impl(
+        "all_gather_into_tensor_out", _all_gather_into_tensor_out_native_meta, "Meta"
+    )
+    lib_impl.impl("all_gather_into_tensor", _all_gather_into_tensor_native_meta, "Meta")
+    lib_impl.impl(
+        "all_gather_into_tensor_coalesced",
+        _all_gather_into_tensor_coalesced_native_meta,
+        "Meta",
+    )
+    lib_impl.impl("reduce_scatter_tensor", _reduce_scatter_tensor_native_meta, "Meta")
+    lib_impl.impl(
+        "reduce_scatter_tensor_coalesced",
+        _reduce_scatter_tensor_coalesced_native_meta,
+        "Meta",
+    )
+    lib_impl.impl("all_to_all_single", _all_to_all_single_meta, "Meta")
+    lib_impl.impl("broadcast", _broadcast_meta, "Meta")
+    lib_impl.impl("broadcast_", _broadcast__meta, "Meta")
 
-# mark these ops has side effect so that they won't be removed by DCE
-torch.fx.node.has_side_effect(torch.ops._c10d_functional.wait_tensor.default)  # type: ignore[has-type]
-torch.fx.node.has_side_effect(torch.ops._c10d_functional.wait_tensor)  # type: ignore[has-type]
+    # mark these ops has side effect so that they won't be removed by DCE
+    torch.fx.node.has_side_effect(torch.ops._c10d_functional.wait_tensor.default)
+    torch.fx.node.has_side_effect(torch.ops._c10d_functional.wait_tensor)
 
-# Register legacy ops for backward compatibility
-# TODO(yifu): remove these in functional collective beta release
-legacy_lib = torch.library.Library("c10d_functional", "DEF")
-legacy_lib_impl = torch.library.Library("c10d_functional", "IMPL")
-ops_defs = [
-    "broadcast(Tensor self, int src, str tag, int[] ranks, int group_size) -> Tensor",
-    "all_reduce(Tensor self, str reduceOp, str tag, int[] ranks, int group_size) -> Tensor",
-    "all_reduce_coalesced(Tensor[] self, str reduceOp, str tag, int[] ranks, int group_size) -> Tensor[]",
-    "wait_tensor(Tensor self) -> Tensor",
-    "all_gather_into_tensor(Tensor shard, str tag, int[] ranks, int group_size) -> Tensor",
-    "all_gather_into_tensor_coalesced(Tensor[] input, str tag, int[] ranks, int group_size) -> Tensor[]",
-    "reduce_scatter_tensor(Tensor input, str reduceOp, str tag, int[] ranks, int group_size) -> Tensor",
-    "reduce_scatter_tensor_coalesced(Tensor[] inputs, str reduceOp, str tag, int[] ranks, int group_size) -> Tensor[]",
-    "all_to_all_single(Tensor input, SymInt[]? output_split_sizes, SymInt[]? input_split_sizes, str tag, int[] ranks, int group_size) -> Tensor",  # noqa: B950
-]
+    # Register legacy ops for backward compatibility
+    # TODO(yifu): remove these in functional collective beta release
+    legacy_lib = torch.library.Library("c10d_functional", "DEF")
+    legacy_lib_impl = torch.library.Library("c10d_functional", "IMPL")
+    ops_defs = [
+        "broadcast(Tensor self, int src, str tag, int[] ranks, int group_size) -> Tensor",
+        "all_reduce(Tensor self, str reduceOp, str tag, int[] ranks, int group_size) -> Tensor",
+        "all_reduce_coalesced(Tensor[] self, str reduceOp, str tag, int[] ranks, int group_size) -> Tensor[]",
+        "wait_tensor(Tensor self) -> Tensor",
+        "all_gather_into_tensor(Tensor shard, str tag, int[] ranks, int group_size) -> Tensor",
+        "all_gather_into_tensor_coalesced(Tensor[] input, str tag, int[] ranks, int group_size) -> Tensor[]",
+        "reduce_scatter_tensor(Tensor input, str reduceOp, str tag, int[] ranks, int group_size) -> Tensor",
+        "reduce_scatter_tensor_coalesced(Tensor[] inputs, str reduceOp, str tag, int[] ranks, int group_size) -> Tensor[]",
+        "all_to_all_single(Tensor input, SymInt[]? output_split_sizes, SymInt[]? input_split_sizes, str tag, int[] ranks, int group_size) -> Tensor",  # noqa: B950
+    ]
 
-my_module = sys.modules[__name__]
-for op_def in ops_defs:
-    op_name = op_def[0 : op_def.index("(")]
-    backend_impl = getattr(fun_col_impl, f"_{op_name}")
-    legacy_lib.define(op_def, tags=torch.Tag.pt2_compliant_tag)
-    legacy_lib_impl.impl(op_name, backend_impl, "CompositeImplicitAutograd")
+    my_module = sys.modules[__name__]
+    for op_def in ops_defs:
+        op_name = op_def[0 : op_def.index("(")]
+        backend_impl = getattr(fun_col_impl, f"_{op_name}")
+        legacy_lib.define(op_def, tags=torch.Tag.pt2_compliant_tag)
+        legacy_lib_impl.impl(op_name, backend_impl, "CompositeImplicitAutograd")
+
+else:
+    warnings.warn(
+        "PyTorch Distributed functional collectives do not work with torch::deploy."
+    )
 
 
 """
@@ -1082,14 +1064,12 @@ def all_gather_tensor_inplace(
     tag: str = "",
     gather_dim: int = 0,
 ):
-    if async_op:
-        raise AssertionError(
-            "Can't remap async version of inplace op to functional collective"
-        )
+    assert not async_op, (
+        "Can't remap async version of inplace op to functional collective"
+    )
 
     group = group or dist.group.WORLD
-    if group is None:
-        raise AssertionError("group cannot be None")
+    assert group is not None
 
     return output_tensor.copy_(all_gather_tensor(input_tensor, gather_dim, group, tag))
 
@@ -1103,14 +1083,12 @@ def reduce_scatter_tensor_inplace(
     scatter_dim: int = 0,
     tag: str = "",
 ):
-    if async_op:
-        raise AssertionError(
-            "Can't remap async version of inplace op to functional collective"
-        )
+    assert not async_op, (
+        "Can't remap async version of inplace op to functional collective"
+    )
 
     group = group or dist.group.WORLD
-    if group is None:
-        raise AssertionError("group cannot be None")
+    assert group is not None
 
     return output.copy_(reduce_scatter_tensor(input, op, scatter_dim, group, tag))
 
@@ -1134,14 +1112,12 @@ def all_reduce_inplace(
     async_op: bool = False,
     tag: str = "",
 ):
-    if async_op:
-        raise AssertionError(
-            "Can't remap async version of inplace op to functional collective"
-        )
+    assert not async_op, (
+        "Can't remap async version of inplace op to functional collective"
+    )
 
     group = group or dist.group.WORLD
-    if group is None:
-        raise AssertionError("group cannot be None")
+    assert group is not None
 
     return tensor.copy_(all_reduce(tensor, op, group, tag))
 
@@ -1155,14 +1131,12 @@ def all_to_all_inplace(
     async_op=False,
     tag: str = "",
 ):
-    if async_op:
-        raise AssertionError(
-            "Can't remap async version of inplace op to functional collective"
-        )
+    assert not async_op, (
+        "Can't remap async version of inplace op to functional collective"
+    )
 
     group = group or dist.group.WORLD
-    if group is None:
-        raise AssertionError("group cannot be None")
+    assert group is not None
 
     return output.copy_(
         all_to_all_single(
@@ -1182,16 +1156,15 @@ def all_gather_inplace(
     async_op=False,
     tag: str = "",
 ):
-    if async_op:
-        raise AssertionError(
-            "Can't remap async version of inplace op to functional collective"
-        )
-    if tensor.dim() != 0 and not all(t.size(0) == tensor.size(0) for t in tensor_list):
-        raise AssertionError("Remapping variable size all_gather is not yet supported")
+    assert not async_op, (
+        "Can't remap async version of inplace op to functional collective"
+    )
+    assert all(t.size(0) == tensor.size(0) for t in tensor_list), (
+        "Remapping variable size all_gather is not yet supported"
+    )
 
     group = group or dist.group.WORLD
-    if group is None:
-        raise AssertionError("group cannot be None")
+    assert group is not None
 
     output = all_gather_tensor(tensor, 0, group, tag)
 
@@ -1200,19 +1173,14 @@ def all_gather_inplace(
     output_splits = []
     offset = 0
     for t in tensor_list:
-        is_scalar = t.dim() == 0
-        t_offset = 1 if is_scalar else t.size(0)
-        # pyrefly: ignore [unsupported-operation]
-        out = output[offset] if is_scalar else output[offset : offset + t_offset]
-        output_splits.append(out)
-        # pyrefly: ignore [unsupported-operation]
-        offset += t_offset
+        output_splits.append(output[offset : offset + t.size(0)])
+        offset += t.size(0)
     for dst, src in zip(tensor_list, output_splits):
         dst.copy_(src)
     return tensor_list
 
 
-from torch.distributed.distributed_c10d import (  # pyrefly: ignore  # deprecated; pyrefly: ignore [deprecated]
+from torch.distributed.distributed_c10d import (
     _all_gather_base as legacy_all_gather_base,
     _reduce_scatter_base as legacy_reduce_scatter_base,
     all_gather as legacy_all_gather,
@@ -1226,11 +1194,11 @@ from torch.distributed.distributed_c10d import (  # pyrefly: ignore  # deprecate
 # This dict should contain sets of functions that dynamo is allowed to remap.
 # Functions in this set should accept the same args/kwargs 1:1 as their mapping.
 traceable_collective_remaps = {
-    legacy_allgather: all_gather_tensor_inplace,  # type: ignore[has-type]
-    legacy_reducescatter: reduce_scatter_tensor_inplace,  # type: ignore[has-type]
-    legacy_allreduce: all_reduce_inplace,  # type: ignore[has-type]
-    legacy_all_to_all_single: all_to_all_inplace,  # type: ignore[has-type]
-    legacy_all_gather: all_gather_inplace,  # type: ignore[has-type]
-    legacy_reduce_scatter_base: reduce_scatter_tensor_inplace,  # type: ignore[has-type]
-    legacy_all_gather_base: all_gather_tensor_inplace,  # type: ignore[has-type]
+    legacy_allgather: all_gather_tensor_inplace,
+    legacy_reducescatter: reduce_scatter_tensor_inplace,
+    legacy_allreduce: all_reduce_inplace,
+    legacy_all_to_all_single: all_to_all_inplace,
+    legacy_all_gather: all_gather_inplace,
+    legacy_reduce_scatter_base: reduce_scatter_tensor_inplace,
+    legacy_all_gather_base: all_gather_tensor_inplace,
 }

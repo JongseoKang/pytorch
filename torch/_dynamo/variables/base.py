@@ -1,3 +1,5 @@
+# mypy: ignore-errors
+
 """
 Core variable tracking functionality for Dynamo. This module defines the fundamental
 classes and systems used to track and manage variables during Dynamo's operation.
@@ -14,17 +16,13 @@ computations.
 """
 
 import collections
-import logging
-from collections.abc import Callable, ItemsView, KeysView, Sequence, ValuesView
+from collections.abc import ItemsView, KeysView, Sequence, ValuesView
 from enum import Enum
-from typing import Any, NoReturn, Optional, TYPE_CHECKING
-
-from torch._guards import Guard
-from torch.fx.proxy import Node
+from typing import Any, Callable, Optional, TYPE_CHECKING
 
 from .. import graph_break_hints, variables
 from ..current_scope_id import current_scope_id
-from ..exc import raise_observed_exception, unimplemented
+from ..exc import raise_observed_exception, unimplemented_v2
 from ..guards import GuardBuilder, install_guard
 from ..source import AttrSource, Source
 from ..utils import cmp_name_to_op_mapping, istype
@@ -32,12 +30,7 @@ from ..utils import cmp_name_to_op_mapping, istype
 
 if TYPE_CHECKING:
     from ..codegen import PyCodegen
-    from ..symbolic_convert import InstructionTranslator
-    from .constant import ConstantVariable
-    from .functions import UserFunctionVariable
-
-
-log = logging.getLogger(__name__)
+    from ..symbolic_convert import InstructionTranslator, InstructionTranslatorBase
 
 
 class SourceType(Enum):
@@ -96,7 +89,7 @@ class MutationType:
         elif typ is SourceType.New:
             self.scope = current_scope_id()
         else:
-            unimplemented(
+            unimplemented_v2(
                 gb_type="Unsupported SourceType",
                 context=f"MutationType.__init__ {self} {typ}",
                 explanation=f"Dynamo does not support the type `{typ}`",
@@ -122,10 +115,10 @@ class ValueMutationNew(MutationType):
     def __init__(self) -> None:
         super().__init__(SourceType.New)
 
-    def __hash__(self) -> int:
+    def __hash__(self):
         return id(self)
 
-    def __eq__(self, other: object) -> bool:
+    def __eq__(self, other):
         return self is other
 
 
@@ -146,7 +139,7 @@ class ValueMutationExisting(MutationType):
     # filter out which pre-existing values it needs to generate mutation for.
     is_modified: bool
 
-    def __init__(self, is_modified: bool = False) -> None:
+    def __init__(self, is_modified: bool = False):
         super().__init__(SourceType.Existing)
         self.is_modified = is_modified
 
@@ -156,6 +149,9 @@ class AttributeMutation(MutationType):
     This case of VariableTracker.mutation_type marker indicates that Dynamo
     allows mutation on the value's attributes.
     """
+
+    def __init__(self, typ: SourceType):
+        super().__init__(typ)
 
 
 class AttributeMutationExisting(AttributeMutation):
@@ -170,7 +166,7 @@ class AttributeMutationExisting(AttributeMutation):
     be used afterwards in Python.
     """
 
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__(SourceType.Existing)
 
 
@@ -186,16 +182,16 @@ class AttributeMutationNew(AttributeMutation):
     the Python world.
     """
 
-    def __init__(self, cls_source: Optional[Source] = None) -> None:
+    def __init__(self, cls_source: Optional[Source] = None):
         super().__init__(SourceType.New)
         self.cls_source = cls_source
 
 
-def _is_top_level_scope(scope_id: int) -> bool:
+def _is_top_level_scope(scope_id):
     return scope_id == 1
 
 
-def is_side_effect_safe(m: MutationType) -> bool:
+def is_side_effect_safe(m: MutationType):
     scope_id = current_scope_id()
 
     # In the top-level scope (if no HigherOrderOperators are involved),
@@ -213,15 +209,15 @@ def is_side_effect_safe(m: MutationType) -> bool:
 class AsPythonConstantNotImplementedError(NotImplementedError):
     vt: "VariableTracker"
 
-    def __init__(self, vt: "VariableTracker") -> None:
+    def __init__(self, vt: "VariableTracker"):
         super().__init__(f"{vt} is not a constant")
         self.vt = vt
 
 
 class VariableTrackerMeta(type):
-    all_subclasses: list[type] = []
+    all_subclasses = []
 
-    def __instancecheck__(cls: type, instance: object) -> bool:
+    def __instancecheck__(cls, instance) -> bool:
         """Make isinstance work with LazyVariableTracker"""
         # This is super expensive - just having it costs over 4% of tracing
         # time!
@@ -231,10 +227,8 @@ class VariableTrackerMeta(type):
             instance = instance.realize()
         return type.__instancecheck__(cls, instance)
 
-    def __init__(
-        cls: type, name: str, bases: tuple[type, ...], attrs: dict[str, Any]
-    ) -> None:
-        super().__init__(name, bases, attrs)  # type: ignore[misc]
+    def __init__(cls, name, bases, attrs) -> None:
+        super().__init__(name, bases, attrs)
         VariableTrackerMeta.all_subclasses.append(cls)
 
 
@@ -258,7 +252,7 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         "user_code_variable_name",
     }
 
-    def clone(self, **kwargs: Any) -> "VariableTracker":
+    def clone(self, **kwargs):
         """Shallow copy with some (optional) changes"""
         args = dict(self.__dict__)
         args.update(kwargs)
@@ -301,14 +295,14 @@ class VariableTracker(metaclass=VariableTrackerMeta):
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}()"
 
-    def debug_repr(self) -> str:
+    def debug_repr(self):
         # Intended to be overridden to provide more info
         try:
             return repr(self.as_python_constant())
         except NotImplementedError:
             return repr(self)
 
-    def python_type(self) -> type:
+    def python_type(self):
         """
         Abstract method to be implemented by subclasses of VariableTracker.
 
@@ -337,42 +331,40 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         except NotImplementedError:
             raise NotImplementedError(f"{self} has no type") from None
 
-    def python_type_name(self) -> str:
+    def python_type_name(self):
         try:
             return self.python_type().__name__
         except NotImplementedError:
             return "<unknown type>"
 
-    def as_python_constant(self) -> Any:
+    def as_python_constant(self):
         """For constants"""
         raise AsPythonConstantNotImplementedError(self)
 
-    def guard_as_python_constant(self) -> Any:
+    def guard_as_python_constant(self):
         """Similar to as_python_constant(), but add ID_MATCH guards to try to force things to become constants"""
         try:
             return self.as_python_constant()
         except NotImplementedError:
-            unimplemented(
+            unimplemented_v2(
                 gb_type="Not a Python constant",
                 context=f"guard_as_python_constant {self}",
                 explanation=f"Failed to convert {self} into a Python constant.",
                 hints=[],
             )
 
-    def is_python_constant(self) -> bool:
+    def is_python_constant(self):
         try:
             self.as_python_constant()
             return True
         except NotImplementedError:
             return False
 
-    def make_guard(self, fn: Callable[..., Any]) -> Guard:
+    def make_guard(self, fn):
         if self.source:
             return self.source.make_guard(fn)
         raise NotImplementedError
 
-    # TODO[@lucaskabela] - change this type to `InstructionTranslatorBase`
-    # and cascade that (large blast radius)
     def const_getattr(self, tx: "InstructionTranslator", name: str) -> Any:
         """getattr(self, name) returning a python constant"""
         raise NotImplementedError
@@ -383,23 +375,21 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         if not variables.ConstantVariable.is_literal(value):
             raise NotImplementedError
         source = self.source and AttrSource(self.source, name)
-        if source and not isinstance(self, variables.ConstantVariable):
-            # The second condition is to avoid guards on const getattr objects
-            # like __code__.co_argcount
+        if source:
             install_guard(source.make_guard(GuardBuilder.CONSTANT_MATCH))
         return variables.ConstantVariable.create(value, source=source)
 
-    def is_proxy(self) -> bool:
+    def is_proxy(self):
         try:
             self.as_proxy()
             return True
         except NotImplementedError:
             return False
 
-    def as_proxy(self) -> Any:
+    def as_proxy(self):
         raise NotImplementedError(str(self))
 
-    def maybe_fx_node(self) -> Optional[Node]:
+    def maybe_fx_node(self):
         try:
             proxy = self.as_proxy()
             import torch.fx
@@ -410,13 +400,13 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         except NotImplementedError:
             return None
 
-    def reconstruct(self, codegen: "PyCodegen") -> None:
+    def reconstruct(self, codegen: "PyCodegen"):
         raise NotImplementedError
 
-    def unpack_var_sequence(self, tx: Any) -> list["VariableTracker"]:
+    def unpack_var_sequence(self, tx) -> list["VariableTracker"]:
         raise NotImplementedError
 
-    def force_unpack_var_sequence(self, tx: Any) -> list["VariableTracker"]:
+    def force_unpack_var_sequence(self, tx) -> list["VariableTracker"]:
         # like unpack_var_sequence, but should only be used when it is
         # safe to eagerly (vs. lazily) unpack this variable.
         # e.g. map(f, x) is normally evaluated lazily but sometimes
@@ -425,7 +415,7 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         # it should only be called once.
         return self.unpack_var_sequence(tx)
 
-    def has_unpack_var_sequence(self, tx: Any) -> bool:
+    def has_unpack_var_sequence(self, tx) -> bool:
         try:
             self.unpack_var_sequence(tx)
             return True
@@ -433,21 +423,29 @@ class VariableTracker(metaclass=VariableTrackerMeta):
             return False
 
     # NB: don't call force_unpack_var_sequence, especially if it mutates!
-    def has_force_unpack_var_sequence(self, tx: Any) -> bool:
+    def has_force_unpack_var_sequence(self, tx) -> bool:
         return self.has_unpack_var_sequence(tx)
 
     # Forces unpacking the var sequence while also applying a function to each element.
     # Only use when it is safe to eagerly unpack this variable (like force_unpack_var_sequence).
     # INVARIANT: variable must satisfy has_force_unpack_var_sequence() == True!
-    def force_apply_to_var_sequence(
-        self, tx: Any, fn: Callable[["VariableTracker"], Any]
-    ) -> None:
+    def force_apply_to_var_sequence(self, tx, fn) -> None:
         assert self.has_force_unpack_var_sequence(tx)
         for v in self.unpack_var_sequence(tx):
             fn(v)
 
-    def call_obj_hasattr(self, tx: Any, name: str) -> "ConstantVariable":
-        unimplemented(
+    def inspect_parameter_names(self) -> list[str]:
+        unimplemented_v2(
+            gb_type="Unsupported inspect call",
+            context=f"inspect_parameter_names {self}",
+            explanation=f"Dynamo does not know how to trace the function `{self.debug_repr()}`",
+            hints=[],
+        )
+
+    def call_obj_hasattr(
+        self, tx: "InstructionTranslator", name: str
+    ) -> "VariableTracker":
+        unimplemented_v2(
             gb_type="Unsupported hasattr call",
             context=f"call_obj_hasattr {self} {name}",
             explanation=f"Dynamo does not know how to trace the function `{self.debug_repr()}`",
@@ -459,11 +457,11 @@ class VariableTracker(metaclass=VariableTrackerMeta):
 
     def call_function(
         self,
-        tx: Any,
+        tx: "InstructionTranslator",
         args: Sequence["VariableTracker"],
-        kwargs: dict[str, "VariableTracker"],
+        kwargs: "dict[str, VariableTracker]",
     ) -> "VariableTracker":
-        unimplemented(
+        unimplemented_v2(
             gb_type="Unsupported function call",
             context=f"call_function {self} {args} {kwargs}",
             explanation=f"Dynamo does not know how to trace the function `{self.debug_repr()}`",
@@ -475,10 +473,10 @@ class VariableTracker(metaclass=VariableTrackerMeta):
 
     def call_method(
         self,
-        tx: Any,
-        name: str,
-        args: list["VariableTracker"],
-        kwargs: dict[str, "VariableTracker"],
+        tx,
+        name,
+        args: "list[VariableTracker]",
+        kwargs: "dict[str, VariableTracker]",
     ) -> "VariableTracker":
         if name == "__len__" and self.has_unpack_var_sequence(tx):
             assert not (args or kwargs)
@@ -509,7 +507,7 @@ class VariableTracker(metaclass=VariableTrackerMeta):
                 or tx.output.side_effects.has_pending_mutation(self)
                 or tx.output.side_effects.has_pending_mutation(other)
             ):
-                unimplemented(
+                unimplemented_v2(
                     gb_type="Builtin `operator.*` comparison with constant `self` failed",
                     context=f"call_method {self} {name} {args} {kwargs}",
                     explanation=f"Failed to compare {self} with {other}, "
@@ -549,95 +547,14 @@ class VariableTracker(metaclass=VariableTrackerMeta):
                 "This can happen unintentionally if a previous graph break happens with a builtin iterator "
                 "in the local scope."
             )
-            hints.append(
-                "List/dict comprehensions in Python <= 3.11 result in implicit function calls, which Dynamo "
-                "cannot trace as a top level frame. Possible workarounds are (1) use a loop instead of a comprehension, "
-                "(2) fix any graph breaks in the function above the comprehension, (3) wrap the comprehension in a "
-                "function, or (4) use Python 3.12+."
-            )
-        unimplemented(
+        unimplemented_v2(
             gb_type="Unsupported method call",
             context=f"call_method {self} {name} {args} {kwargs}",
             explanation=f"Dynamo does not know how to trace method `{name}` of class `{self.python_type_name()}`",
             hints=hints,
         )
 
-    def call_tree_map(
-        self,
-        tx: Any,
-        tree_map_fn: "UserFunctionVariable",
-        map_fn: "VariableTracker",
-        rest: Sequence["VariableTracker"],
-        tree_map_kwargs: dict[str, "VariableTracker"],
-    ) -> "VariableTracker":
-        """Performance optimization to implement optree.tree_map faster than tracing it"""
-        is_leaf_var = tree_map_kwargs.get("is_leaf")
-        if is_leaf_var is not None and not (
-            is_leaf_var.is_python_constant()
-            and is_leaf_var.as_python_constant() is None
-        ):
-            pred_result = is_leaf_var.call_function(tx, [self], {})
-            try:
-                leaf_decision = pred_result.as_python_constant()
-            except NotImplementedError:
-                return self._tree_map_fallback(
-                    tx,
-                    tree_map_fn,
-                    map_fn,
-                    rest,
-                    tree_map_kwargs,
-                )
-            if leaf_decision:
-                return map_fn.call_function(tx, [self, *rest], {})
-
-        return self.call_tree_map_branch(
-            tx,
-            tree_map_fn,
-            map_fn,
-            rest,
-            tree_map_kwargs,
-        )
-
-    def call_tree_map_branch(
-        self,
-        tx: Any,
-        tree_map_fn: "UserFunctionVariable",
-        map_fn: "VariableTracker",
-        rest: Sequence["VariableTracker"],
-        tree_map_kwargs: dict[str, "VariableTracker"],
-    ) -> "VariableTracker":
-        """Emulate optree.tree_map without is_leaf/none_is_leaf checks (handled above)"""
-        return self._tree_map_fallback(
-            tx,
-            tree_map_fn,
-            map_fn,
-            rest,
-            tree_map_kwargs,
-        )
-
-    def _tree_map_fallback(
-        self,
-        tx: Any,
-        tree_map_fn: "UserFunctionVariable",
-        map_fn: "VariableTracker",
-        rest: Sequence["VariableTracker"],
-        tree_map_kwargs: dict[str, "VariableTracker"],
-    ) -> "VariableTracker":
-        tree_map_fn_copy = tree_map_fn.clone()
-        tree_map_fn_copy._maybe_call_tree_map_fastpath = lambda *args, **kwargs: None  # type: ignore[missing-attribute]
-        log.debug(
-            "tree_map fastpath fallback triggered for %s (rest=%s, kwargs=%s)",
-            self,
-            rest,
-            tree_map_kwargs,
-        )
-        return tree_map_fn_copy.call_function(
-            tx,
-            [map_fn, self, *rest],
-            tree_map_kwargs,
-        )
-
-    def set_name_hint(self, name: str) -> None:
+    def set_name_hint(self, name):
         pass
 
     def realize(self) -> "VariableTracker":
@@ -648,32 +565,32 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         """Used by LazyVariableTracker to return the real VariableTracker if it already exists"""
         return self
 
-    def is_realized(self) -> bool:
+    def is_realized(self):
         """Used by LazyVariableTracker to indicate an unrealized node"""
         return True
 
-    def next_variable(self, tx: Any) -> "VariableTracker":
-        unimplemented(
+    def next_variable(self, tx):
+        unimplemented_v2(
             gb_type="Unsupported next() call",
             context=f"next({self})",
             explanation=f"Dynamo does not know how to trace calling `next()` on variable `{self}`.",
             hints=[*graph_break_hints.USER_ERROR],
         )
 
-    def is_strict_mode(self, tx: Any) -> bool:
-        return bool(tx.strict_checks_fn and tx.strict_checks_fn(self))
+    def is_strict_mode(self, tx):
+        return tx.strict_checks_fn and tx.strict_checks_fn(self)
 
-    def is_mutable(self) -> bool:
+    def is_mutable(self):
         """Whether Dynamo allows mutation on this variable."""
         return not self.is_immutable()
 
-    def is_immutable(self) -> bool:
+    def is_immutable(self):
         """Whether Dynamo bans mutation on this variable."""
         return self.mutation_type is None
 
     @staticmethod
     def build(
-        tx: Any,
+        tx: "InstructionTranslatorBase",
         value: Any,
         source: Optional[Source] = None,
     ) -> Any:
@@ -686,8 +603,8 @@ class VariableTracker(metaclass=VariableTrackerMeta):
     def __init__(
         self,
         *,
-        source: Optional[Source] = None,
-        mutation_type: Optional[MutationType] = None,
+        source: Source = None,
+        mutation_type: MutationType = None,
     ) -> None:
         super().__init__()
         self.source = source
@@ -711,12 +628,7 @@ class VariableTracker(metaclass=VariableTrackerMeta):
                 assert source is not None
 
 
-def raise_type_error_exc(tx: Any, msg_str: str) -> NoReturn:
-    msg = variables.ConstantVariable.create(msg_str)
-    raise_observed_exception(TypeError, tx, args=[msg])
-
-
-def typestr(*objs: object) -> str:
+def typestr(*objs):
     if len(objs) == 1:
         (obj,) = objs
         if isinstance(obj, VariableTracker):

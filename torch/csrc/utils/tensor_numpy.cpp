@@ -1,4 +1,3 @@
-#include <fmt/format.h>
 #include <torch/csrc/THP.h>
 #include <torch/csrc/utils/tensor_numpy.h>
 #define WITH_NUMPY_IMPORT_ARRAY
@@ -9,32 +8,30 @@
 
 namespace torch::utils {
 PyObject* tensor_to_numpy(const at::Tensor&, bool) {
-  TORCH_CHECK(false, "PyTorch was compiled without NumPy support");
+  throw std::runtime_error("PyTorch was compiled without NumPy support");
 }
 at::Tensor tensor_from_numpy(
     PyObject* obj,
     bool warn_if_not_writeable /*=true*/) {
-  TORCH_CHECK(false, "PyTorch was compiled without NumPy support");
+  throw std::runtime_error("PyTorch was compiled without NumPy support");
 }
 
 bool is_numpy_available() {
-  TORCH_CHECK(false, "PyTorch was compiled without NumPy support");
+  throw std::runtime_error("PyTorch was compiled without NumPy support");
 }
 
 bool is_numpy_int(PyObject* obj) {
-  TORCH_CHECK(false, "PyTorch was compiled without NumPy support");
+  throw std::runtime_error("PyTorch was compiled without NumPy support");
 }
 bool is_numpy_scalar(PyObject* obj) {
-  TORCH_CHECK(false, "PyTorch was compiled without NumPy support");
+  throw std::runtime_error("PyTorch was compiled without NumPy support");
 }
-at::Tensor tensor_from_cuda_array_interface(
-    PyObject* obj,
-    std::optional<c10::Device> device_opt) {
-  TORCH_CHECK(false, "PyTorch was compiled without NumPy support");
+at::Tensor tensor_from_cuda_array_interface(PyObject* obj) {
+  throw std::runtime_error("PyTorch was compiled without NumPy support");
 }
 
 void warn_numpy_not_writeable() {
-  TORCH_CHECK(false, "PyTorch was compiled without NumPy support");
+  throw std::runtime_error("PyTorch was compiled without NumPy support");
 }
 
 // No-op stubs.
@@ -108,7 +105,7 @@ static std::vector<int64_t> to_aten_shape(int ndim, npy_intp* values) {
 static std::vector<int64_t> seq_to_aten_shape(PyObject* py_seq) {
   int ndim = PySequence_Length(py_seq);
   if (ndim == -1) {
-    TORCH_CHECK_TYPE(false, "shape and strides must be sequences");
+    throw TypeError("shape and strides must be sequences");
   }
   auto result = std::vector<int64_t>(ndim);
   for (const auto i : c10::irange(ndim)) {
@@ -144,10 +141,6 @@ PyObject* tensor_to_numpy(const at::Tensor& tensor, bool force /*=false*/) {
         tensor.device().str().c_str(),
         " device type tensor to numpy. Use Tensor.cpu() to ",
         "copy the tensor to host memory first.");
-
-    TORCH_CHECK(
-        !at::_is_zerotensor(tensor),
-        " Cannot convert a ZeroTensor to numpy. Set force=True if you need the zero array.");
 
     TORCH_CHECK(
         !(at::GradMode::is_enabled() && tensor.requires_grad()),
@@ -190,9 +183,6 @@ PyObject* tensor_to_numpy(const at::Tensor& tensor, bool force /*=false*/) {
   if (!array)
     return nullptr;
 
-  if (at::_is_zerotensor(tensor))
-    PyArray_FILLWBYTE(reinterpret_cast<PyArrayObject*>(array.get()), 0);
-
   // TODO: This attempts to keep the underlying memory alive by setting the base
   // object of the ndarray to the tensor and disabling resizes on the storage.
   // This is not sufficient. For example, the tensor's storage may be changed
@@ -222,7 +212,9 @@ void warn_numpy_not_writeable() {
 at::Tensor tensor_from_numpy(
     PyObject* obj,
     bool warn_if_not_writeable /*=true*/) {
-  TORCH_CHECK(is_numpy_available(), "Numpy is not available");
+  if (!is_numpy_available()) {
+    throw std::runtime_error("Numpy is not available");
+  }
   TORCH_CHECK_TYPE(
       PyArray_Check(obj),
       "expected np.ndarray (got ",
@@ -311,8 +303,7 @@ int aten_to_numpy_dtype(const ScalarType scalar_type) {
     case kBool:
       return NPY_BOOL;
     default:
-      TORCH_CHECK_TYPE(
-          false, "Got unsupported ScalarType ", toString(scalar_type));
+      throw TypeError("Got unsupported ScalarType %s", toString(scalar_type));
   }
 }
 
@@ -364,12 +355,10 @@ ScalarType numpy_dtype_to_aten(int dtype) {
   auto pytype = THPObjectPtr(PyArray_TypeObjectFromType(dtype));
   if (!pytype)
     throw python_error();
-  TORCH_CHECK_TYPE(
-      false,
-      fmt::format(
-          "can't convert np.ndarray of type {}. The only supported types are: "
-          "float64, float32, float16, complex64, complex128, int64, int32, int16, int8, uint64, uint32, uint16, uint8, and bool.",
-          ((PyTypeObject*)pytype.get())->tp_name));
+  throw TypeError(
+      "can't convert np.ndarray of type %s. The only supported types are: "
+      "float64, float32, float16, complex64, complex128, int64, int32, int16, int8, uint64, uint32, uint16, uint8, and bool.",
+      ((PyTypeObject*)pytype.get())->tp_name);
 }
 
 bool is_numpy_int(PyObject* obj) {
@@ -387,16 +376,16 @@ bool is_numpy_scalar(PyObject* obj) {
        PyArray_IsScalar(obj, ComplexFloating));
 }
 
-at::Tensor tensor_from_cuda_array_interface(
-    PyObject* obj,
-    std::optional<c10::Device> device_opt) {
-  TORCH_CHECK(is_numpy_available(), "Numpy is not available");
+at::Tensor tensor_from_cuda_array_interface(PyObject* obj) {
+  if (!is_numpy_available()) {
+    throw std::runtime_error("Numpy is not available");
+  }
   auto cuda_dict =
       THPObjectPtr(PyObject_GetAttrString(obj, "__cuda_array_interface__"));
   TORCH_INTERNAL_ASSERT(cuda_dict);
 
   if (!PyDict_Check(cuda_dict.get())) {
-    TORCH_CHECK_TYPE(false, "`__cuda_array_interface__` must be a dict");
+    throw TypeError("`__cuda_array_interface__` must be a dict");
   }
 
   // Extract the `obj.__cuda_array_interface__['shape']` attribute
@@ -407,7 +396,7 @@ at::Tensor tensor_from_cuda_array_interface(
       throw python_error();
     }
     if (py_shape == nullptr) {
-      TORCH_CHECK_TYPE(false, "attribute `shape` must exist");
+      throw TypeError("attribute `shape` must exist");
     }
     sizes = seq_to_aten_shape(py_shape);
   }
@@ -421,7 +410,7 @@ at::Tensor tensor_from_cuda_array_interface(
       throw python_error();
     }
     if (py_typestr == nullptr) {
-      TORCH_CHECK_TYPE(false, "attribute `typestr` must exist");
+      throw TypeError("attribute `typestr` must exist");
     }
     PyArray_Descr* descr = nullptr;
     TORCH_CHECK_VALUE(
@@ -443,10 +432,10 @@ at::Tensor tensor_from_cuda_array_interface(
       throw python_error();
     }
     if (py_data == nullptr) {
-      TORCH_CHECK_TYPE(false, "attribute `shape` data exist");
+      throw TypeError("attribute `shape` data exist");
     }
     if (!PyTuple_Check(py_data) || PyTuple_GET_SIZE(py_data) != 2) {
-      TORCH_CHECK_TYPE(false, "`data` must be a 2-tuple of (int, bool)");
+      throw TypeError("`data` must be a 2-tuple of (int, bool)");
     }
     data_ptr = PyLong_AsVoidPtr(PyTuple_GET_ITEM(py_data, 0));
     if (data_ptr == nullptr && PyErr_Occurred()) {
@@ -457,8 +446,8 @@ at::Tensor tensor_from_cuda_array_interface(
       throw python_error();
     }
     if (read_only) {
-      TORCH_CHECK_TYPE(
-          false, "the read only flag is not supported, should always be False");
+      throw TypeError(
+          "the read only flag is not supported, should always be False");
     }
   }
 
@@ -472,8 +461,8 @@ at::Tensor tensor_from_cuda_array_interface(
     if (py_strides != nullptr && py_strides != Py_None) {
       if (PySequence_Length(py_strides) == -1 ||
           static_cast<size_t>(PySequence_Length(py_strides)) != sizes.size()) {
-        TORCH_CHECK_TYPE(
-            false, "strides must be a sequence of the same length as shape");
+        throw TypeError(
+            "strides must be a sequence of the same length as shape");
       }
       strides = seq_to_aten_shape(py_strides);
 
@@ -496,13 +485,7 @@ at::Tensor tensor_from_cuda_array_interface(
     // ref:
     // https://numba.readthedocs.io/en/stable/cuda/cuda_array_interface.html#cuda-array-interface-version-3
     if (data_ptr != nullptr) {
-      if (device_opt.has_value() && device_opt->has_index()) {
-        // if device_opt is provided with explicit device index, use it
-        return device_opt;
-      } else {
-        // otherwise infer from cudaPointerGetAttributes later in from_blob
-        return std::nullopt;
-      }
+      return {};
     } else {
       const auto current_device = at::detail::getCUDAHooks().getCurrentDevice();
       return Device(

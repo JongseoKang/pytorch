@@ -1,7 +1,7 @@
 # mypy: allow-untyped-defs
 import random
 from collections.abc import Iterator, Sized
-from typing import TypeVar
+from typing import Optional, TypeVar
 
 import torch
 from torch.utils.data.datapipes._decorator import functional_datapipe
@@ -35,20 +35,18 @@ class SamplerIterDataPipe(IterDataPipe[_T_co]):
         self,
         datapipe: IterDataPipe,
         sampler: type[Sampler] = SequentialSampler,
-        sampler_args: tuple | None = None,
-        sampler_kwargs: dict | None = None,
+        sampler_args: Optional[tuple] = None,
+        sampler_kwargs: Optional[dict] = None,
     ) -> None:
-        if not isinstance(datapipe, Sized):
-            raise AssertionError(
-                "Sampler class requires input datapipe implemented `__len__`"
-            )
+        assert isinstance(
+            datapipe, Sized
+        ), "Sampler class requires input datapipe implemented `__len__`"
         super().__init__()
-        # pyrefly: ignore [bad-assignment]
         self.datapipe = datapipe
         self.sampler_args = () if sampler_args is None else sampler_args
         self.sampler_kwargs = {} if sampler_kwargs is None else sampler_kwargs
-        self.sampler_kwargs["data_source"] = self.datapipe
-        self.sampler = sampler(*self.sampler_args, **self.sampler_kwargs)
+        # https://github.com/python/mypy/pull/9629 will solve
+        self.sampler = sampler(*self.sampler_args, data_source=self.datapipe, **self.sampler_kwargs)  # type: ignore[misc]
 
     def __iter__(self) -> Iterator[_T_co]:
         return iter(self.sampler)
@@ -99,7 +97,7 @@ class ShufflerIterDataPipe(IterDataPipe[_T_co]):
     buffer_size: int
     _buffer: list[_T_co]
     _enabled: bool
-    _seed: int | None
+    _seed: Optional[int]
     _rng: random.Random
 
     def __init__(
@@ -113,8 +111,7 @@ class ShufflerIterDataPipe(IterDataPipe[_T_co]):
         # TODO: Performance optimization
         #       buffer can be a fixed size and remove expensive `append()` and `len()` operations
         self._buffer: list[_T_co] = []
-        if buffer_size <= 0:
-            raise AssertionError("buffer_size should be larger than 0")
+        assert buffer_size > 0, "buffer_size should be larger than 0"
         if unbatch_level == 0:
             self.datapipe = datapipe
         else:
@@ -189,5 +186,5 @@ class ShufflerIterDataPipe(IterDataPipe[_T_co]):
         self._rng = random.Random()
         self._rng.setstate(rng_state)
 
-    def __del__(self) -> None:
+    def __del__(self):
         self._buffer.clear()

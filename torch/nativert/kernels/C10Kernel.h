@@ -24,9 +24,10 @@ class C10Kernel : public OpKernel {
   C10Kernel() = delete; // deleted default constructor
   C10Kernel(
       const Node* node,
+      c10::Device device,
       OpKernelKind kind = OpKernelKind::kInterpreterFallbackKernel,
       AliasingSpec&& aliasingSpec = {});
-  ~C10Kernel() override = default;
+  virtual ~C10Kernel() override = default;
 
   [[nodiscard]] const c10::IValue& input(
       uint32_t i,
@@ -57,19 +58,19 @@ class C10Kernel : public OpKernel {
 class SymIntOpKernel : public OpKernel {
  public:
   explicit SymIntOpKernel(const Node* node) : OpKernel(node) {}
-  void computeInternal(ExecutionFrame& executionFrame) const final;
+  void computeInternal(ExecutionFrame& executionFrame) const override final;
 };
 
 class SymBoolOpKernel : public OpKernel {
  public:
   explicit SymBoolOpKernel(const Node* node) : OpKernel(node) {}
-  void computeInternal(ExecutionFrame& executionFrame) const final;
+  void computeInternal(ExecutionFrame& executionFrame) const override final;
 };
 
 class SymFloatOpKernel : public OpKernel {
  public:
   explicit SymFloatOpKernel(const Node* node) : OpKernel(node) {}
-  void computeInternal(ExecutionFrame& executionFrame) const final;
+  void computeInternal(ExecutionFrame& executionFrame) const override final;
 };
 
 // ScalarOpKernel does binary arithmetic operations on scalar values.
@@ -78,7 +79,7 @@ class SymFloatOpKernel : public OpKernel {
 class ScalarBinaryOpKernel : public OpKernel {
  public:
   explicit ScalarBinaryOpKernel(const Node* node) : OpKernel(node) {}
-  void computeInternal(ExecutionFrame& executionFrame) const final;
+  void computeInternal(ExecutionFrame& executionFrame) const override final;
 };
 
 } // namespace torch::nativert

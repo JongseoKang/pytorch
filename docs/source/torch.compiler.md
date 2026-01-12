@@ -39,7 +39,7 @@ TorchDynamo requires a backend that converts the captured graphs into a fast
 machine code. Different backends can result in various optimization gains.
 The default backend is called TorchInductor, also known as *inductor*,
 TorchDynamo has a list of supported backends developed by our partners,
-which can be seen by running `torch.compiler.list_backends()` each of which
+which can be see by running `torch.compiler.list_backends()` each of which
 with its optional dependencies.
 
 Some of the most commonly used backends include:
@@ -59,6 +59,8 @@ Some of the most commonly used backends include:
      - CUDA graphs with AOT Autograd. `Read more <https://github.com/pytorch/torchdynamo/pull/757>`__
    * - ``torch.compile(m, backend="ipex")``
      - Uses IPEX on CPU. `Read more <https://github.com/intel/intel-extension-for-pytorch>`__
+   * - ``torch.compile(m, backend="onnxrt")``
+     - Uses ONNX Runtime for training on CPU/GPU. :doc:`Read more <onnx_dynamo_onnxruntime_backend>`
 ```
 
 **Inference-only backends**
@@ -82,48 +84,54 @@ Some of the most commonly used backends include:
 
 ## Read More
 
-```{toctree}
-:caption: Getting Started for PyTorch Users
-:maxdepth: 2
+```{eval-rst}
+.. toctree::
+   :caption: Getting Started for PyTorch Users
+   :maxdepth: 1
 
-torch.compiler_get_started
-torch.compiler_api
-torch.compiler.config
-torch.compiler_dynamic_shapes
-torch.compiler_fine_grain_apis
-torch.compiler_backward
-torch.compiler_aot_inductor
-torch.compiler_inductor_profiling
-torch.compiler_profiling_torch_compile
-torch.compiler_faq
-torch.compiler_troubleshooting
-torch.compiler_performance_dashboard
-torch.compiler_inductor_provenance
+   torch.compiler_get_started
+   torch.compiler_api
+   torch.compiler.config
+   torch.compiler_fine_grain_apis
+   torch.compiler_aot_inductor
+   torch.compiler_inductor_profiling
+   torch.compiler_profiling_torch_compile
+   torch.compiler_faq
+   torch.compiler_troubleshooting
+   torch.compiler_performance_dashboard
+   torch.compiler_inductor_provenance
 ```
 
-```{toctree}
-:caption: torch.compile Programming Model
-:maxdepth: 2
+```{eval-rst}
+.. toctree::
+   :caption: `torch.compile` Programming Model
 
-compile/programming_model
+   compile/programming_model
 ```
 
-```{toctree}
-:caption: Deep Dive for PyTorch Developers
-:maxdepth: 1
+% _If you want to contribute a developer-level topic
+%  that provides in-depth overview of a torch._dynamo feature,
+%  add in the below toc.
 
-torch.compiler_dynamo_overview
-torch.compiler_dynamo_deepdive
-torch.compiler_nn_module
-torch.compiler_cudagraph_trees
-torch.compiler_fake_tensor
+```{eval-rst}
+.. toctree::
+   :caption: Deep Dive for PyTorch Developers
+   :maxdepth: 1
+
+   torch.compiler_dynamo_overview
+   torch.compiler_dynamo_deepdive
+   torch.compiler_dynamic_shapes
+   torch.compiler_nn_module
+   torch.compiler_cudagraph_trees
+   torch.compiler_fake_tensor
 ```
 
-```{toctree}
-:caption: HowTo for PyTorch Backend Vendors
-:maxdepth: 1
+```{eval-rst}
+.. toctree::
+   :caption: HowTo for PyTorch Backend Vendors
+   :maxdepth: 1
 
-torch.compiler_custom_backends
-torch.compiler_transformations
-torch.compiler_ir
+   torch.compiler_custom_backends
+   torch.compiler_transformations
+   torch.compiler_ir
 ```

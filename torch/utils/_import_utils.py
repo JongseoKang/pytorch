@@ -1,6 +1,9 @@
 import functools
 import importlib.util
 from types import ModuleType
+from typing import Optional
+
+import torch
 
 
 def _check_module_exists(name: str) -> bool:
@@ -19,11 +22,15 @@ def _check_module_exists(name: str) -> bool:
 
 @functools.lru_cache
 def dill_available() -> bool:
-    return _check_module_exists("dill")
+    return (
+        _check_module_exists("dill")
+        # dill fails to import under torchdeploy
+        and not torch._running_with_deploy()
+    )
 
 
 @functools.lru_cache
-def import_dill() -> ModuleType | None:
+def import_dill() -> Optional[ModuleType]:
     if not dill_available():
         return None
 

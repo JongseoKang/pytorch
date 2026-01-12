@@ -242,20 +242,15 @@ class CKTileGemmTemplate(CKTileTemplate):
         constexpr auto TileK = {{instance_namespace}}::TileK;
         constexpr auto kPrefetchStages = BaseGemmPipeline::PrefetchStages;
 
-        const auto BiasTerms = std::array<const void*, 0> ();
-        const auto BiasStrides = std::array<int32_t, 0> ();
-
-        auto kargs = ck_tile::UniversalGemmKernelArgs<> {
-           {X},
-           {W},
-           BiasTerms,
+        auto kargs = ck_tile::GemmKernelArgs {
+           X,
+           W,
            Y,
            M,
            N,
            K,
-           {LDA},
-           {LDB},
-           BiasStrides,
+           LDA,
+           LDB,
            LDC,
            kBatch
         };
@@ -693,18 +688,11 @@ class CKTileGemmTemplate(CKTileTemplate):
             elif epilogue_type == "CShuffle":
                 return r"""
             constexpr auto kMemoryOperation = ck_tile::memory_operation_enum::set;
-            using DsDataType = ck_tile::tuple<>; // no bias terms for vanilla GEMM
-            using DsLayout = ck_tile::tuple<>;
-            constexpr auto ELayout = CLayout;
-            using CDEElementWise = ck_tile::element_wise::PassThrough; // no-op
             using EpilogueProblem = ck_tile::CShuffleEpilogueProblem<ADataType,
                                                                      BDataType,
-                                                                     DsDataType,
                                                                      AccDataType,
                                                                      CDataType,
-                                                                     DsLayout,
-                                                                     ELayout,
-                                                                     CDEElementWise,
+                                                                     CLayout,
                                                                      GemmPipelineProblem::kBlockSize,
                                                                      TileM,
                                                                      TileN,
@@ -750,9 +738,9 @@ class CKTileGemmTemplate(CKTileTemplate):
         """
         The primary entry point for the code rendering process used in this template.
         """
-        epilogue_nodes = kwargs.get("epilogue_nodes")
+        epilogue_nodes = kwargs.get("epilogue_nodes", None)
         assert epilogue_nodes is None or 0 == len(epilogue_nodes)
-        template_buffer_node = kwargs.get("template_buffer_node")
+        template_buffer_node = kwargs.get("template_buffer_node", None)
         if template_buffer_node is not None:
             self.output_node = template_buffer_node
         assert 2 == len(self.input_nodes)

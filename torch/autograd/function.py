@@ -4,9 +4,8 @@ import inspect
 import itertools
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable
-from typing import Any, Concatenate, Optional, TypeVar
-from typing_extensions import deprecated, ParamSpec
+from typing import Any, Optional
+from typing_extensions import deprecated
 
 import torch
 import torch._C as _C
@@ -29,10 +28,6 @@ __all__ = [
 # Unique id provider for each class inheriting from Function
 # This is incremented in FunctionMeta during class definition
 AUTOGRAD_FUNCTION_COUNTER = itertools.count()
-
-_T = TypeVar("_T")
-_R = TypeVar("_R")
-_P = ParamSpec("_P")
 
 
 # Formerly known as: _ContextMethodMixin
@@ -146,11 +141,10 @@ class FunctionCtx:
 
         """
         for tensor in tensors:
-            if not (isinstance(tensor, torch.Tensor) or tensor is None):
-                raise AssertionError(
-                    "save_for_forward expects all arguments to be tensors; you should "
-                    "save non-tensors as attributes on ctx."
-                )
+            assert isinstance(tensor, torch.Tensor) or tensor is None, (
+                "save_for_forward expects all arguments to be tensors; you should "
+                "save non-tensors as attributes on ctx."
+            )
 
         self.saved_for_forward = tensors
 
@@ -371,7 +365,6 @@ class _SingleLevelFunction(
             @staticmethod
             def forward(*args: Any, **kwargs: Any) -> Any:
                 pass
-
 
             @staticmethod
             def setup_context(ctx: Any, inputs: Tuple[Any, ...], output: Any) -> None:
@@ -601,13 +594,11 @@ def _is_setup_context_defined(fn):
     return fn != _SingleLevelFunction.setup_context
 
 
-def once_differentiable(
-    fn: Callable[Concatenate[_T, _P], _R],
-) -> Callable[Concatenate[_T, _P], _R]:
+def once_differentiable(fn):
     @functools.wraps(fn)
-    def wrapper(ctx: _T, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+    def wrapper(ctx, *args):
         with torch.no_grad():
-            outputs = fn(ctx, *args, **kwargs)
+            outputs = fn(ctx, *args)
 
         if not torch.is_grad_enabled():
             return outputs
@@ -628,14 +619,12 @@ def once_differentiable(
             return outputs
 
         if not isinstance(outputs, tuple):
-            outputs_ = (outputs,)
-        else:
-            outputs_ = outputs
+            outputs = (outputs,)
 
         err_fn = _functions.DelayedError(
             b"trying to differentiate twice a function that was marked "
             b"with @once_differentiable",
-            len(outputs_),
+            len(outputs),
         )
 
         # Create aliases of each output that has requires_grad=True. We need
@@ -647,7 +636,7 @@ def once_differentiable(
                 var.requires_grad = True
             return var
 
-        return err_fn(*[fake_requires_grad(v) for v in outputs_])  # type: ignore[return-value]
+        return err_fn(*[fake_requires_grad(v) for v in outputs])
 
     return wrapper
 
@@ -777,7 +766,6 @@ class NestedIOFunction(Function):
     This class is here only for backward compatibility reasons.
     Use :class:`Function` instead of this for any new use case.
     """
-
     # The 'type: ignore' statements are needed here because these functions are declared as '@staticmethod' in the
     # superclass (Function) but are instance methods here, which mypy reports as incompatible.
 

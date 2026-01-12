@@ -9,8 +9,7 @@ from pathlib import Path
 
 from setuptools import setup
 
-import torch
-from torch.utils.cpp_extension import BuildExtension, CUDAExtension, SyclExtension
+from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 
 ROOT_DIR = Path(__file__).parent
@@ -41,17 +40,10 @@ def get_extension():
         "cxx": ["-fdiagnostics-color=always"],
     }
 
-    if torch.cuda.is_available():
-        sources = list(CSRC_DIR.glob("**/*.cu"))
-        extension = CUDAExtension
-    elif torch.xpu.is_available():
-        sources = list(CSRC_DIR.glob("**/*.sycl"))
-        extension = SyclExtension
-    else:
-        raise AssertionError("Expected CUDA or XPU device backend, found none")
+    sources = list(CSRC_DIR.glob("**/*.cu"))
 
     return [
-        extension(
+        CUDAExtension(
             "python_agnostic._C",
             sources=sorted(str(s) for s in sources),
             py_limited_api=True,

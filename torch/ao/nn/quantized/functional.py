@@ -2,6 +2,7 @@
 r"""Functional interface (quantized)."""
 
 import warnings
+from typing import Optional
 
 import torch
 from torch import Tensor
@@ -438,9 +439,9 @@ def interpolate(
 def linear(
     input: Tensor,
     weight: Tensor,
-    bias: Tensor | None = None,
-    scale: float | None = None,
-    zero_point: int | None = None,
+    bias: Optional[Tensor] = None,
+    scale: Optional[float] = None,
+    zero_point: Optional[int] = None,
 ) -> Tensor:
     r"""
     Applies a linear transformation to the incoming quantized data:
@@ -557,8 +558,8 @@ def leaky_relu(
     input: Tensor,
     negative_slope: float = 0.01,
     inplace: bool = False,
-    scale: float | None = None,
-    zero_point: int | None = None,
+    scale: Optional[float] = None,
+    zero_point: Optional[int] = None,
 ):
     r"""
     Quantized version of the.
@@ -723,8 +724,7 @@ def upsample(input, size=None, scale_factor=None, mode="nearest", align_corners=
         affects the outputs.
     """
     warnings.warn(
-        "nn.quantized.functional.upsample is deprecated. Use nn.quantized.functional.interpolate instead.",
-        stacklevel=2,
+        "nn.quantized.functional.upsample is deprecated. Use nn.quantized.functional.interpolate instead."
     )
     return interpolate(input, size, scale_factor, mode, align_corners)
 
@@ -749,8 +749,7 @@ def upsample_bilinear(input, size=None, scale_factor=None):
     """
     # DeprecationWarning is ignored by default
     warnings.warn(
-        "nn.quantized.functional.upsample_bilinear is deprecated. Use nn.quantized.functional.interpolate instead.",
-        stacklevel=2,
+        "nn.quantized.functional.upsample_bilinear is deprecated. Use nn.quantized.functional.interpolate instead."
     )
     return interpolate(input, size, scale_factor, mode="bilinear", align_corners=True)
 
@@ -775,7 +774,6 @@ def upsample_nearest(input, size=None, scale_factor=None):
     """
     # DeprecationWarning is ignored by default
     warnings.warn(
-        "nn.quantized.functional.upsample_nearest is deprecated. Use nn.quantized.functional.interpolate instead.",
-        stacklevel=2,
+        "nn.quantized.functional.upsample_nearest is deprecated. Use nn.quantized.functional.interpolate instead."
     )
     return interpolate(input, size, scale_factor, mode="nearest")

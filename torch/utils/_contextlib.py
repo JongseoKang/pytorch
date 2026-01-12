@@ -6,9 +6,7 @@ import functools
 import inspect
 import sys
 import warnings
-from collections.abc import Callable
-from typing import Any, cast, overload, TypeVar
-from typing_extensions import Self
+from typing import Any, Callable, cast, TypeVar
 
 
 # Used for annotating the decorator usage of _DecoratorContextManager (e.g.,
@@ -50,7 +48,7 @@ def _wrap_generator(ctx_factory, func):
                         gen.close()
                     raise
 
-                except BaseException:  # noqa: B036
+                except BaseException:
                     # Propagate the exception thrown at us by the caller
                     with ctx_factory():
                         response = gen.throw(*sys.exc_info())
@@ -87,14 +85,13 @@ def context_decorator(ctx, func):
     be a multi-shot context manager that can be directly invoked multiple times)
     or a callable that produces a context manager.
     """
-    if callable(ctx) and hasattr(ctx, "__enter__"):
-        raise AssertionError(
-            f"Passed in {ctx} is both callable and also a valid context manager "
-            "(has __enter__), making it ambiguous which interface to use.  If you "
-            "intended to pass a context manager factory, rewrite your call as "
-            "context_decorator(lambda: ctx()); if you intended to pass a context "
-            "manager directly, rewrite your call as context_decorator(lambda: ctx)"
-        )
+    assert not (callable(ctx) and hasattr(ctx, "__enter__")), (
+        f"Passed in {ctx} is both callable and also a valid context manager "
+        "(has __enter__), making it ambiguous which interface to use.  If you "
+        "intended to pass a context manager factory, rewrite your call as "
+        "context_decorator(lambda: ctx()); if you intended to pass a context "
+        "manager directly, rewrite your call as context_decorator(lambda: ctx)"
+    )
 
     if not callable(ctx):
 
@@ -119,7 +116,6 @@ def context_decorator(ctx, func):
 
     @functools.wraps(func)
     def decorate_context(*args, **kwargs):
-        # pyrefly: ignore [bad-context-manager]
         with ctx_factory():
             return func(*args, **kwargs)
 
@@ -159,12 +155,7 @@ class _DecoratorContextManager:
 class _NoParamDecoratorContextManager(_DecoratorContextManager):
     """Allow a context manager to be used as a decorator without parentheses."""
 
-    @overload
-    def __new__(cls, orig_func: F) -> F: ...  # type: ignore[misc]
-    @overload
-    def __new__(cls, orig_func: None = None) -> Self: ...
-
-    def __new__(cls, orig_func: F | None = None) -> Self | F:  # type: ignore[misc]
+    def __new__(cls, orig_func=None):
         if orig_func is None:
             return super().__new__(cls)
         return cls()(orig_func)

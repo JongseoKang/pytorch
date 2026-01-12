@@ -26,7 +26,6 @@ from torch.testing._internal.common_quantized import (
 )
 from torch.testing._internal.common_utils import (
     IS_MACOS,
-    IS_WINDOWS,
     parametrize,
     skipIfWindows,
     TEST_MKL,
@@ -52,7 +51,7 @@ aten = torch.ops.aten
 
 
 def patches(fn):
-    def skip_cache(self, choices, name, key, benchmark, hint_override=None):
+    def skip_cache(self, choices, name, key, benchmark):
         if benchmark is None:
             return {}
         timings = benchmark(choices)
@@ -297,10 +296,6 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
                     dtype == torch.float16
                     and torch.ops.mkldnn._is_mkldnn_fp16_supported()
                 )
-                or (
-                    dtype == torch.float32
-                    and not dynamo_config.assume_static_by_default
-                )
             )
             and epilogue != "mul"
             and epilogue != "div"
@@ -309,15 +304,22 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
                 and epilogue == "add"
                 and not bias
             )
+            or (
+                dtype == torch.float32
+                and epilogue == "add"
+                and not bias
+                and not dynamo_config.assume_static_by_default
+            )
         ):
             # Several scenarios where epilogue fusion is not counted in:
             # 1. For bfloat16, the epilogue fusion is part of the template,
             #    not fused via scheduler. This will also be true for float16 when
-            #    hardware has the float16 instruction. And this will also be true
-            #    for float32 dynamic mode. The exception is mul or div fusion
-            #    which is not supported for oneDNN linear.
+            #    hardware has the float16 instruction. The exception is mul or
+            #    div fusion which is not supported for oneDNN linear.
             # 2. For bfloat16/float16, when oneDNN linear is not applied, linear w/o bias
             #    plus epilogue add is treated as linear w/ bias.
+            # 3. For float32, when dynamic shapes is enabled, mkl linear is not applied.
+            #    and linear w/o bias plus epilogue add is treated as addmm.
             self.assertEqual(counters["inductor"]["cpp_epilogue_fusion_counter"], 0)
         else:
             self.assertEqual(counters["inductor"]["cpp_epilogue_fusion_counter"], 1)
@@ -798,7 +800,7 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
         with verify(dtype) as (atol, rtol):
             self.common(mod, (v,), atol=atol, rtol=rtol)
         self.assertEqual(counters["inductor"]["cpp_templated_kernel_counter"], 3)
-        self.assertEqual(counters["inductor"]["cpp_epilogue_fusion_counter"], 0)
+        self.assertEqual(counters["inductor"]["cpp_epilogue_fusion_counter"], 2)
 
     @unittest.skipIf(
         not torch._C._cpu._is_amx_tile_supported(), "AMX ISA support is required"
@@ -828,7 +830,7 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
         self.assertEqual(counters["inductor"]["cpp_templated_kernel_counter"], 1)
         vec_amx = VecAMX()
         # Currently brgemm config is only added for half
-        if dtype == torch.half and not vec_amx.is_amx_fp16_supported():
+        if dtype == torch.half:
             self._check_brgemm_counter(vec_amx)
         else:
             self._check_amx_counter(vec_amx)
@@ -1956,7 +1958,7 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
         input = torch.randn(*B, in_features).to(dtype=torch.float32)
 
         other = torch.randn(*B, out_features).to(dtype=dtype)
-        # Avoid hitting qlinear inplace sum fusion
+        # Avoid hiting qlinear inplace sum fusion
         if input_3d:
             other2 = torch.randn(B[0] * B[1], out_features).to(dtype=dtype)
         else:
@@ -1973,7 +1975,7 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
 
             def forward(self, x, other, other2):
                 res = self.epilogue(self.linear(x) + other)
-                # Avoid hitting qlinear inplace sum fusion
+                # Avoid hiting qlinear inplace sum fusion
                 if self.input_3d:
                     other2 = other2.view(2, other2.size(0) // 2, other2.size(1))
                 else:
@@ -2213,7 +2215,7 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
             def forward(self, x):
                 return [linear(x) for linear in self.linears]
 
-        # each linear has different num of out features, thus invalid grouped gemm
+        # each linear has different num of out features, thus invaild grouped gemm
         dtypes = []
         if torch.ops.mkldnn._is_mkldnn_bf16_supported():
             dtypes.append(torch.bfloat16)
@@ -2680,7 +2682,7 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
     @torch.no_grad
     @unittest.skipIf(not TEST_MKL, "Test requires MKL")
     @parametrize("bs", (5,))
-    @parametrize("Mdim", (3, 64))  # Test small Mdim which uses reshaped weights
+    @parametrize("Mdim", (64,))
     @dtypes(torch.float)
     def test_bmm_self_square(self, bs, Mdim, dtype):
         class M(torch.nn.Module):
@@ -2695,32 +2697,6 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
         mod = M().to(dtype=dtype).eval()
         with verify(dtype) as (atol, rtol):
             self.common(mod, (u,), atol=atol, rtol=rtol)
-        self.assertEqual(counters["inductor"]["cpp_templated_kernel_counter"], 1)
-
-    @patches
-    @torch.no_grad
-    @unittest.skipIf(not TEST_MKL, "Test requires MKL")
-    @parametrize("bs", (5,))
-    @parametrize("Mdim", (16,))
-    @parametrize("Kdim", (32,))
-    @parametrize("Ndim", (64,))
-    @dtypes(torch.float)
-    def test_bmm_with_broadcasted_mat1(self, bs, Mdim, Kdim, Ndim, dtype):
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-
-            def forward(self, x, w):
-                assert x.dim() == 2, f"Expected x to be 2D, got {x.dim()}D"
-                x_expanded = x.unsqueeze(0).expand(bs, -1, -1)
-                return x_expanded @ w
-
-        counters.clear()
-        u = torch.randn(Mdim, Kdim).to(dtype=dtype)
-        v = torch.randn(bs, Kdim, Ndim).to(dtype=dtype)
-        mod = M().to(dtype=dtype).eval()
-        with verify(dtype) as (atol, rtol):
-            self.common(mod, (u, v), atol=atol, rtol=rtol)
         self.assertEqual(counters["inductor"]["cpp_templated_kernel_counter"], 1)
 
     @patches
@@ -2792,33 +2768,6 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
             self.common(mod, (x, w), atol=atol, rtol=rtol)
         self.assertEqual(counters["inductor"]["cpp_templated_kernel_counter"], 1)
         self.assertEqual(counters["inductor"]["cpp_epilogue_fusion_counter"], 1)
-
-    @patches
-    @torch.no_grad
-    @parametrize("bs", (1, 50))
-    @parametrize("Mdim", (192,))
-    @parametrize("Kdim", (196,))
-    @parametrize("Ndim", (84, 385))
-    @dtypes(torch.float, torch.bfloat16, torch.half)
-    def test_bmm_with_y_storage_offset(self, dtype, bs, Mdim, Kdim, Ndim):
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-
-            def forward(self, x, y):
-                # y_with_offset: contiguous, but has non-zero storage offset
-                y_with_offset = torch.empty(
-                    (3, *y.shape), dtype=y.dtype, device=y.device
-                )[2].copy_(y)
-                return x @ y_with_offset
-
-        counters.clear()
-        u = torch.randn(bs, Mdim, Kdim).to(dtype=dtype)
-        v = torch.randn(bs, Kdim, Ndim).to(dtype=dtype)
-        mod = M().to(dtype=dtype).eval()
-        with verify(dtype) as (atol, rtol):
-            self.common(mod, (u, v), atol=atol, rtol=rtol)
-        self.assertEqual(counters["inductor"]["cpp_templated_kernel_counter"], 1)
 
     @patches
     @torch.no_grad
@@ -2935,47 +2884,6 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
         v = torch.randn(48, 512, 64)
         with verify(u.dtype) as (atol, rtol):
             self.common(mod, (u, v))
-
-    @unittest.skipIf(
-        not torch._C._cpu._is_amx_tile_supported(), "AMX ISA support is required"
-    )
-    @inductor_config.patch({"freezing": True})
-    @patches
-    @torch.no_grad
-    @parametrize("batch_size", (1024,))
-    @parametrize("in_features", (1024,))
-    @parametrize("out_features", (2048,))
-    @dtypes(torch.bfloat16)
-    def test_linear_reuse_kernels(self, batch_size, in_features, out_features, dtype):
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear_x = torch.nn.Linear(in_features, out_features)
-                self.linear_y = torch.nn.Linear(out_features, in_features)
-                self.linear_z = torch.nn.Linear(in_features, out_features)
-
-            def forward(self, x):
-                out = self.linear_x(x)
-                out = self.linear_y(out)
-                out = self.linear_z(out)
-                return out
-
-        x = torch.randn(batch_size, in_features).to(dtype=dtype)
-        mod = M().to(dtype=dtype).eval()
-        with verify(dtype) as (atol, rtol):
-            ref_res = mod(x)
-            m = torch.compile(mod)
-            res, code = run_and_get_cpp_code(m, x)
-            self.assertEqual(
-                res,
-                ref_res,
-                atol=atol,
-                rtol=rtol,
-                equal_nan=True,
-                exact_dtype=True,
-            )
-            # Check that only 2 kernels are in the generated code
-            assert code.count("AMXState amx_state") == 2
 
 
 @dynamo_config.patch({"dynamic_shapes": True, "assume_static_by_default": False})
@@ -3186,5 +3094,5 @@ instantiate_device_type_tests(
 if __name__ == "__main__":
     from torch.testing._internal.inductor_utils import HAS_CPU
 
-    if HAS_CPU and not (IS_MACOS or IS_WINDOWS):
+    if HAS_CPU and not IS_MACOS:
         run_tests()

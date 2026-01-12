@@ -1,3 +1,5 @@
+# mypy: allow-untyped-defs
+
 """
 Side effect tracking and management for TorchDynamo's compilation system.
 
@@ -26,12 +28,11 @@ import contextlib
 import inspect
 import warnings
 import weakref
-from collections.abc import Generator, MutableMapping
+from collections.abc import MutableMapping
 from types import CellType
 from typing import Any, Optional, TYPE_CHECKING
 
 import torch.nn
-from torch._dynamo.variables.misc import AutogradFunctionContextVariable
 
 from . import graph_break_hints, utils, variables
 from .bytecode_transformation import (
@@ -41,8 +42,8 @@ from .bytecode_transformation import (
     create_instruction,
 )
 from .codegen import PyCodegen
-from .exc import SideEffectsError, unimplemented
-from .source import GlobalSource, LocalCellSource, Source, TempLocalSource
+from .exc import SideEffectsError, unimplemented_v2
+from .source import GlobalSource, LocalCellSource, LocalSource, Source
 from .utils import is_frozen_dataclass, nn_module_new, object_new
 from .variables.base import (
     AttributeMutation,
@@ -57,25 +58,21 @@ from .variables.user_defined import FrozenDataClassVariable
 
 
 if TYPE_CHECKING:
-    from torch._dynamo.output_graph import OutputGraph
-    from torch._dynamo.symbolic_convert import InstructionTranslatorBase
-    from torch._dynamo.variables.lists import ListVariable
+    from torch._dynamo.symbolic_convert import InstructionTranslator
 
 
-def _manual_dict_setitem(
-    dict_from: dict[Any, Any], dict_to: dict[Any, Any], mro_index: int
-) -> None:
+def _manual_dict_setitem(dict_from, dict_to, mro_index):
     # Carefully calls the dict or OrderedDict `clear` or `__setitem__`. We have
     # to be careful because we don't want to trigger the user defined object
     # setitem or clear. The mro_index is used to find the dict/OrderedDict from
     # the class mro.
     dict_class = type(dict_to).__mro__[mro_index]
-    dict_class.clear(dict_to)  # type: ignore[attr-defined]
+    dict_class.clear(dict_to)
     for k, v in dict_from.items():
-        dict_class.__setitem__(dict_to, k, v)  # type: ignore[index]
+        dict_class.__setitem__(dict_to, k, v)
 
 
-def _manual_list_update(list_from: list[Any], list_to: list[Any]) -> None:
+def _manual_list_update(list_from, list_to):
     list.clear(list_to)
     list.extend(list_to, list_from)
 
@@ -106,27 +103,13 @@ class SideEffects:
 
     def __init__(
         self,
-        output_graph: "OutputGraph",
-        id_to_variable: Optional[dict[int, VariableTracker]] = None,
-        store_attr_mutations: Optional[
-            dict[VariableTracker, dict[str, VariableTracker]]
-        ] = None,
-        keepalive: Optional[list[Any]] = None,
-        save_for_backward: Optional[
-            list[tuple[AutogradFunctionContextVariable, list[VariableTracker]]]
-        ] = None,
-        tensor_hooks: Optional[
-            dict[
-                int,
-                tuple[
-                    "variables.TensorVariable",
-                    VariableTracker,
-                    "variables.RemovableHandleVariable",
-                    str,
-                ],
-            ]
-        ] = None,
-    ) -> None:
+        output_graph,
+        id_to_variable=None,
+        store_attr_mutations=None,
+        keepalive=None,
+        save_for_backward=None,
+        tensor_hooks=None,
+    ):
         super().__init__()
         self.output_graph_weakref = weakref.ref(output_graph)
         self.id_to_variable = id_to_variable or {}
@@ -139,26 +122,7 @@ class SideEffects:
         self._has_existing_dict_mutation = False
         # Track Compiled Autograd final callbacks that must be called at the end of Compiled Autograd backward graph.
         # Only applicable if this graph is created from Dynamo tracing in Compiled Autograd.
-        self.ca_final_callbacks_var: Optional[ListVariable] = None
-
-        # Tracks VariableTracker objects whose mutations can be skipped.
-        # For normal mutated variables, Dynamo generates code to replay/reconstruct
-        # the mutations after graph execution. However, variables in this set have
-        # their mutations ignored - the mutations happen during
-        # execution but don't need to be replayed in the generated code.
-        # Used for temporary mutations in contexts like torch.func.functional_call,
-        # where module parameters/buffers are modified but later restored.
-        self.ignore_mutation_on_these_variables: set[VariableTracker] = set()
-
-    def ignore_mutations_on(self, var: VariableTracker) -> None:
-        """Mutations to this variable will be executed but not not tracked,
-        typically used for temporary mutations that are later restored."""
-        self.ignore_mutation_on_these_variables.add(var)
-
-    def stop_ignoring_mutations_on(self, var: VariableTracker) -> None:
-        """Remove a variable from the skip mutation set, restoring normal mutation tracking."""
-        if var in self.ignore_mutation_on_these_variables:
-            self.ignore_mutation_on_these_variables.remove(var)
+        self.ca_final_callbacks_var = None
 
     def __eq__(self, other: object) -> bool:
         assert isinstance(other, SideEffects)
@@ -192,12 +156,10 @@ class SideEffects:
         else:
             return None
 
-    def clone(self) -> "SideEffects":
+    def clone(self):
         """Create a shallow copy"""
-        ref = self.output_graph_weakref()
-        assert ref is not None
         return self.__class__(
-            output_graph=ref,
+            output_graph=self.output_graph_weakref(),
             id_to_variable=dict(self.id_to_variable),
             store_attr_mutations={
                 k: dict(v) for k, v in self.store_attr_mutations.items()
@@ -207,39 +169,36 @@ class SideEffects:
             tensor_hooks=self.tensor_hooks,
         )
 
-    def __contains__(self, item: Any) -> bool:
+    def __contains__(self, item):
         return id(item) in self.id_to_variable
 
-    def __getitem__(self, item: Any) -> VariableTracker:
+    def __getitem__(self, item):
         return self.id_to_variable[id(item)]
 
-    def should_allow_side_effects_under_checkpoint(self) -> bool:
+    def should_allow_side_effects_under_checkpoint(self):
         output_graph = self.output_graph_weakref()
-        return bool(
+        return (
             output_graph
             and output_graph.current_tx.output.current_tracer.under_activation_checkpoint
-            and (
-                output_graph.current_tx.output.current_tracer.allow_side_effects_under_checkpoint
-                or torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
-            )
+            and output_graph.current_tx.output.current_tracer.allow_side_effects_under_checkpoint
         )
 
-    def should_allow_externally_visible_side_effects_in_subtracer(self) -> bool:
+    def should_allow_externally_visible_side_effects_in_subtracer(self):
         output_graph = self.output_graph_weakref()
-        return bool(
+        return (
             output_graph
             and output_graph.current_tx.output.current_tracer.unsafe_allow_externally_visible_side_effects
         )
 
-    def is_reconstructing_generator(self) -> bool:
+    def is_reconstructing_generator(self):
         output_graph = self.output_graph_weakref()
 
-        return bool(
+        return (
             output_graph
             and output_graph.current_tx.output.current_tracer.is_reconstructing_generator
         )
 
-    def check_allowed_side_effect(self, item: VariableTracker) -> bool:
+    def check_allowed_side_effect(self, item):
         from torch._dynamo.variables.misc import AutogradFunctionContextVariable
 
         # People do things like self.dim = dim inside autograd.Function.
@@ -258,38 +217,28 @@ class SideEffects:
                 "Dynamo needs to fully exhaust the generator, which may cause "
                 "unintended variable modifications."
             )
-        assert item.mutation_type is not None
         if not is_side_effect_safe(item.mutation_type):
             # TODO plumb HOP information here
-            unimplemented(
+            unimplemented_v2(
                 gb_type="HigherOrderOperator: Mutating a variable not in the current scope (SideEffects)",
                 context="",
                 explanation="This is not supported.",
                 hints=[],
             )
-        return False
 
-    def store_attr(
-        self, item: VariableTracker, name: str, value: VariableTracker
-    ) -> None:
+    def store_attr(self, item: VariableTracker, name: str, value: VariableTracker):
         assert self.is_attribute_mutation(item)
         self.check_allowed_side_effect(item)
         if item not in self.store_attr_mutations:
             self.store_attr_mutations[item] = {}
         self.store_attr_mutations[item][name] = value
 
-    def load_attr(
-        self,
-        item: VariableTracker,
-        name: str,
-        deleted_ok: bool = False,
-        check: bool = False,
-    ) -> VariableTracker:
+    def load_attr(self, item, name, deleted_ok=False, check=False):
         if check:
             assert self.is_attribute_mutation(item)
         result = self.store_attr_mutations[item][name]
         if not deleted_ok and isinstance(result, variables.DeletedVariable):
-            unimplemented(
+            unimplemented_v2(
                 gb_type="Attempted to read a deleted variable",
                 context=f"item: {item}, name: {name}",
                 explanation="",
@@ -297,9 +246,9 @@ class SideEffects:
             )
         return result
 
-    def store_cell(self, cellvar: VariableTracker, value: VariableTracker) -> None:
+    def store_cell(self, cellvar, value):
         if cellvar.is_immutable():
-            unimplemented(
+            unimplemented_v2(
                 gb_type="Write to immutable cell",
                 context=f"cellvar: {cellvar}, value: {value}",
                 explanation="Dynamo doesn't support writing to immutable/sourceless cell variables.",
@@ -309,37 +258,33 @@ class SideEffects:
         assert isinstance(value, variables.VariableTracker)
         self.store_attr(cellvar, "cell_contents", value)
 
-    def load_cell(self, cellvar: VariableTracker) -> VariableTracker:
+    def load_cell(self, cellvar):
         assert isinstance(cellvar, variables.CellVariable)
         if self.has_pending_mutation_of_attr(cellvar, "cell_contents"):
             return self.load_attr(cellvar, "cell_contents", check=False)
         if cellvar.pre_existing_contents:
             return cellvar.pre_existing_contents
-        unimplemented(
+        unimplemented_v2(
             gb_type="Read uninitialized cell",
             context=str(cellvar),
             explanation="Attempted to read a cell variable that has not been populated yet.",
             hints=[*graph_break_hints.USER_ERROR],
         )
 
-    def load_global(self, gvar: VariableTracker, name: str) -> VariableTracker:
+    def load_global(self, gvar: VariableTracker, name: str):
         assert isinstance(gvar, variables.VariableTracker)
         return self.load_attr(gvar, name)
 
-    def store_global(
-        self, gvar: VariableTracker, name: str, value: VariableTracker
-    ) -> None:
+    def store_global(self, gvar: VariableTracker, name: str, value: VariableTracker):
         assert isinstance(gvar, variables.VariableTracker)
         assert isinstance(value, variables.VariableTracker)
         self.store_attr(gvar, name, value)
 
     @staticmethod
-    def cls_supports_mutation_side_effects(cls: type) -> bool:
+    def cls_supports_mutation_side_effects(cls):
         return inspect.getattr_static(cls, "__getattribute__", None) in (
             object.__getattribute__,
             dict.__getattribute__,
-            set.__getattribute__,
-            frozenset.__getattribute__,
             int.__getattribute__,
             str.__getattribute__,
             list.__getattribute__,
@@ -347,20 +292,20 @@ class SideEffects:
             BaseException.__getattribute__,
         )
 
-    def is_attribute_mutation(self, item: VariableTracker) -> bool:
+    def is_attribute_mutation(self, item):
         return isinstance(item.mutation_type, AttributeMutation)
 
-    def has_pending_mutation(self, item: VariableTracker) -> bool:
+    def has_pending_mutation(self, item):
         return self.is_attribute_mutation(item) and bool(
             self.store_attr_mutations.get(item)
         )
 
-    def has_pending_mutation_of_attr(self, item: VariableTracker, name: str) -> bool:
+    def has_pending_mutation_of_attr(self, item, name):
         return self.is_attribute_mutation(
             item
         ) and name in self.store_attr_mutations.get(item, ())
 
-    def is_modified(self, item: VariableTracker) -> bool:
+    def is_modified(self, item):
         if item.is_immutable():
             return False
         if isinstance(item.mutation_type, (AttributeMutationNew, ValueMutationNew)):
@@ -374,15 +319,15 @@ class SideEffects:
 
         if self.is_attribute_mutation(item):
             return item in self.store_attr_mutations
-        assert item.mutation_type is not None
-        return item.mutation_type.is_modified  # type: ignore[attr-defined]
+
+        return item.mutation_type.is_modified
 
     def _track_obj(
         self,
         item: Any,
         variable: VariableTracker,
-        mutation_type_cls: type = ValueMutationExisting,
-    ) -> VariableTracker:
+        mutation_type_cls=ValueMutationExisting,
+    ):
         """Start tracking an existing or new variable for mutation"""
         if id(item) in self.id_to_variable:
             raise AssertionError(
@@ -404,7 +349,7 @@ class SideEffects:
         self,
         item: Any,
         variable: VariableTracker,
-    ) -> VariableTracker:
+    ):
         return self._track_obj(
             item,
             variable,
@@ -416,8 +361,8 @@ class SideEffects:
         cls_source: Source,
         user_cls: Any,
         variable_cls: Any,
-        options: dict[str, Any],
-    ) -> VariableTracker:
+        options,
+    ):
         if user_cls is torch.autograd.function.FunctionCtx:
             with warnings.catch_warnings(record=True):
                 obj = torch.autograd.Function()
@@ -432,7 +377,7 @@ class SideEffects:
         self.keepalive.append(obj)
         return variable
 
-    def get_variable_cls(self, user_cls: type) -> type:
+    def get_variable_cls(self, user_cls):
         from torch.overrides import TorchFunctionMode
 
         from .variables.ctx_manager import GenericContextWrappingVariable
@@ -456,8 +401,6 @@ class SideEffects:
             variable_cls = variables.UnspecializedNNModuleVariable
         elif issubclass(user_cls, (dict, collections.OrderedDict)):
             variable_cls = variables.UserDefinedDictVariable
-        elif issubclass(user_cls, (set, frozenset)):
-            variable_cls = variables.UserDefinedSetVariable
         elif issubclass(user_cls, tuple):
             variable_cls = variables.UserDefinedTupleVariable
         elif issubclass(user_cls, list):
@@ -473,11 +416,11 @@ class SideEffects:
 
     def get_example_value(
         self,
-        base_cls_vt: VariableTracker,
-        cls_vt: VariableTracker,
-        init_args: list[VariableTracker],
-    ) -> Any:
-        user_cls = cls_vt.value  # type: ignore[attr-defined]
+        base_cls_vt,
+        cls_vt,
+        init_args,
+    ):
+        user_cls = cls_vt.value
         if issubclass(user_cls, torch.nn.Module):
             # TODO(anijain2305) - Is it possible to remove this specialization?
             obj = nn_module_new(user_cls)
@@ -504,10 +447,10 @@ class SideEffects:
 
     def track_new_user_defined_object(
         self,
-        base_cls_vt: VariableTracker,
-        cls_vt: VariableTracker,
-        init_args: list[VariableTracker],
-    ) -> VariableTracker:
+        base_cls_vt,
+        cls_vt,
+        init_args,
+    ):
         """
         Creates a UserDefinedObjectVariable (or its subclass) variable tracker
         and mark it for attribute mutation tracking.
@@ -517,7 +460,7 @@ class SideEffects:
             base_cls_vt.__new__(user_cls, *init_args)
         """
         cls_source = cls_vt.source
-        user_cls = cls_vt.value  # type: ignore[attr-defined]
+        user_cls = cls_vt.value
         variable_cls = self.get_variable_cls(user_cls)
         obj = self.get_example_value(base_cls_vt, cls_vt, init_args)
 
@@ -534,7 +477,7 @@ class SideEffects:
 
     def track_cell_new(
         self,
-    ) -> VariableTracker:
+    ):
         obj = object()
         variable = variables.CellVariable(
             mutation_type=AttributeMutationNew(),
@@ -545,7 +488,7 @@ class SideEffects:
 
     def track_cell_existing(
         self, source: Optional[Source], cell: CellType, contents: VariableTracker
-    ) -> VariableTracker:
+    ):
         variable = variables.CellVariable(
             # We don't support mutation to cell without source because we need
             # source to properly codegen the mutations.
@@ -557,7 +500,7 @@ class SideEffects:
         self.keepalive.append(cell)
         return variable
 
-    def track_global_existing(self, source: Source, item: Any) -> VariableTracker:
+    def track_global_existing(self, source: Source, item: Any):
         variable = variables.NewGlobalVariable(
             mutation_type=AttributeMutationExisting(),
             source=source,
@@ -566,15 +509,11 @@ class SideEffects:
         self.keepalive.append(item)
         return variable
 
-    def track_save_for_backward(
-        self, ctx: VariableTracker, args: list[VariableTracker]
-    ) -> None:
+    def track_save_for_backward(self, ctx, args):
         assert isinstance(ctx, variables.AutogradFunctionContextVariable)
         self.save_for_backward.append((ctx, args))
 
-    def track_runahead_tensor_and_symvar_side_effects(
-        self, other: "SideEffects"
-    ) -> None:
+    def track_tensor_variables_from_runahead_side_effects(self, other):
         # In higher order ops we want to keep track of tensors seen in the
         # speculate_subgraph so that we don't lift them again as a new input in
         # other speculate_subgraph or in the root tracer.
@@ -582,16 +521,16 @@ class SideEffects:
             other_id = id(other_item)
             other_variable = other.id_to_variable[other_id]
             if other_id not in self.id_to_variable and isinstance(
-                other_variable, (variables.TensorVariable, variables.SymNodeVariable)
+                other_variable, variables.TensorVariable
             ):
                 self.track_object_existing(other_item, other_variable)
 
-    def prune_dead_object_new(self, tx: "InstructionTranslatorBase") -> None:
+    def prune_dead_object_new(self, tx):
         # Avoid VT cycles from e.g., recursive function.
         visited: set[VariableTracker] = set()
         live_new_objects: set[VariableTracker] = set()
 
-        def visit(var: VariableTracker) -> None:
+        def visit(var: VariableTracker):
             if var in visited:
                 return
             visited.add(var)
@@ -607,7 +546,7 @@ class SideEffects:
                     self.store_attr_mutations[var],
                 )
 
-        def is_live(var: VariableTracker) -> bool:
+        def is_live(var: VariableTracker):
             if isinstance(var.mutation_type, AttributeMutationNew):
                 return var in live_new_objects
             return True
@@ -621,27 +560,16 @@ class SideEffects:
         # The only live side effects come from returns (tx.stack), any intermediates
         # during a graph break (tx.symbolic_locals), and mutation on pre-existing variables.
         # Recursively visit Variables and see if any of them have been mutated.
-        init_live_vars = []
-        # gather stack/symbolic_locals for all tx's up the chain
-        cur_tx: Optional[InstructionTranslatorBase] = tx
-        while cur_tx is not None:
-            init_live_vars.extend([cur_tx.stack, cur_tx.symbolic_locals])
-            if cur_tx.parent is not None:
-                # for non-root tx'es, also keep the cells/freevars alive so they get codegen'd properly
-                # TODO see if we could prune dead cells - cell pruning information needs to be forwarded
-                # to the resume function creation as well.
-                assert cur_tx.post_prune_cell_and_freevars is not None
-                init_live_vars.append(cur_tx.post_prune_cell_and_freevars)
-            cur_tx = cur_tx.parent
         VariableTracker.visit(
             visit,
             # TODO track from all possible sources.
-            init_live_vars
-            + [
+            (
+                tx.stack,
+                tx.symbolic_locals,
                 pre_existing_vars,
                 tx.output.backward_state,
                 self.tensor_hooks,
-            ],
+            ),
         )
         # Manually release the self-referential function, which indirectly
         # captures certain `VariableTracker` and affects parts of PT test/logic
@@ -661,10 +589,7 @@ class SideEffects:
             k: v for k, v in self.store_attr_mutations.items() if is_live(k)
         }
 
-    def mutation(self, var: VariableTracker) -> None:
-        if var in self.ignore_mutation_on_these_variables:
-            return
-
+    def mutation(self, var):
         self.check_allowed_side_effect(var)
         if isinstance(var.mutation_type, ValueMutationExisting):
             var.mutation_type.is_modified = True
@@ -675,13 +600,13 @@ class SideEffects:
         ):
             self._has_existing_dict_mutation = True
 
-    def has_existing_dict_mutation(self) -> bool:
+    def has_existing_dict_mutation(self):
         return self._has_existing_dict_mutation
 
-    def _get_modified_vars(self) -> list[VariableTracker]:
+    def _get_modified_vars(self):
         return [var for var in self.id_to_variable.values() if self.is_modified(var)]
 
-    def codegen_save_tempvars(self, cg: PyCodegen) -> None:
+    def codegen_save_tempvars(self, cg: PyCodegen):
         # We must codegen modified VT to their source by default, so that
         # mutation and aliasing are properly accounted for.
         #
@@ -704,9 +629,8 @@ class SideEffects:
                     )
                     cg.extend_output(create_call_function(0, False))
                     cg.add_cache(var)
-                    var.source = TempLocalSource(cg.tempvars[var])  # type: ignore[attr-defined]
+                    var.source = LocalSource(cg.tempvars[var])  # type: ignore[attr-defined]
                 elif var.source is None:
-                    # pyrefly: ignore [bad-assignment]
                     var.source = LocalCellSource(var.local_name)
             elif isinstance(var, variables.TensorVariable):
                 # NOTE: for historical reasons we never assigned local sources
@@ -729,9 +653,9 @@ class SideEffects:
                     # `add_cache` generates STORE and consumes TOS, but we never
                     # cleared it. TODO move this call into `add_cache`
                     cg.clear_tos()
-                    var.source = TempLocalSource(cg.tempvars[var])
+                    var.source = LocalSource(cg.tempvars[var])
             elif isinstance(var, variables.AutogradFunctionContextVariable):
-                unimplemented(
+                unimplemented_v2(
                     gb_type="AutogradFunctionContextVariable escaped Dynamo-traced region",
                     context="",
                     explanation="We cannot reconstruct a torch.autograd.Function's context object.",
@@ -742,8 +666,7 @@ class SideEffects:
                 # base_cls.__new__(user_cls, *args)
                 if isinstance(var, variables.UserDefinedObjectVariable):
 
-                    def load_new_method() -> None:
-                        # pyrefly: ignore [missing-attribute]
+                    def load_new_method():
                         assert var.base_cls_vt is not None
                         cg(var.base_cls_vt)  # type: ignore[attr-defined]
                         cg.extend_output([cg.create_load_attr("__new__")])
@@ -753,18 +676,17 @@ class SideEffects:
                     cg.add_push_null(
                         lambda: cg.load_import_from(utils.__name__, "object_new")
                     )
-                assert var.mutation_type.cls_source is not None
                 cg(var.mutation_type.cls_source)
 
                 # Generate the args to the __new__ method
-                for arg in var.init_args:  # type: ignore[attr-defined]
+                for arg in var.init_args:
                     cg(arg)
 
                 # Call the __new__ method
-                cg.extend_output(create_call_function(1 + len(var.init_args), False))  # type: ignore[attr-defined]
+                cg.extend_output(create_call_function(1 + len(var.init_args), False))
 
                 cg.add_cache(var)
-                var.source = TempLocalSource(cg.tempvars[var])
+                var.source = LocalSource(cg.tempvars[var])
 
         for ctx, args in self.save_for_backward:
             cg(ctx.source)
@@ -778,13 +700,7 @@ class SideEffects:
                 ]
             )
 
-    def register_hook(
-        self,
-        tensor: "variables.TensorVariable",
-        hook: VariableTracker,
-        handle: "variables.RemovableHandleVariable",
-        name: str,
-    ) -> None:
+    def register_hook(self, tensor, hook, handle, name):
         assert isinstance(tensor, variables.TensorVariable)
         assert isinstance(hook, variables.VariableTracker)
         assert (
@@ -800,10 +716,10 @@ class SideEffects:
         assert not handle.idx
         handle.idx = idx
 
-    def remove_hook(self, idx: int) -> None:
+    def remove_hook(self, idx):
         del self.tensor_hooks[idx]
 
-    def codegen_hooks(self, cg: PyCodegen) -> None:
+    def codegen_hooks(self, cg):
         for (
             tensor,
             hook,
@@ -845,7 +761,7 @@ class SideEffects:
             # - The handle's exact user-specified name, "user_code_variable_name", is discerned and associated during STORE_FAST.
             assert tensor.source, "Hooks on non input tensors NYI - should not get here"
 
-            def gen_fn() -> None:
+            def gen_fn():
                 cg(tensor)
                 cg.extend_output([cg.create_load_attr(name)])
 
@@ -857,17 +773,16 @@ class SideEffects:
             # be associated with the return value of register_hook().  This consumes the top of stack.
             cg.add_cache(handle)
 
-    def get_ca_final_callbacks_var(self) -> "variables.ListVariable":
+    def get_ca_final_callbacks_var(self):
         from .variables.base import ValueMutationNew
 
         if self.ca_final_callbacks_var is None:
             self.ca_final_callbacks_var = variables.ListVariable(
                 [], mutation_type=ValueMutationNew()
             )
-
         return self.ca_final_callbacks_var
 
-    def codegen_update_mutated(self, cg: PyCodegen) -> None:
+    def codegen_update_mutated(self, cg: PyCodegen):
         suffixes = []
         for var in self._get_modified_vars():
             if isinstance(var, variables.ListVariable):
@@ -889,7 +804,7 @@ class SideEffects:
                     isinstance(var.maxlen, variables.ConstantVariable)
                     and var.maxlen.value is None
                 ):
-                    unimplemented(
+                    unimplemented_v2(
                         gb_type="Side effect on existing deque with limited maxlen",
                         context="",
                         explanation="This is not supported.",
@@ -990,9 +905,7 @@ class SideEffects:
 
             elif self.is_attribute_mutation(var):
                 if isinstance(
-                    var,
-                    variables.UserDefinedDictVariable,
-                    # pyrefly: ignore [bad-argument-type]
+                    var, variables.UserDefinedDictVariable
                 ) and self.is_modified(var._dict_vt):
                     # Do dict related update manually here. The store_attr
                     # mutations will be applied later.
@@ -1025,7 +938,6 @@ class SideEffects:
                         ]
                     )
 
-                    # pyrefly: ignore [bad-argument-type]
                     cg(var._dict_vt, allow_cache=False)  # Don't codegen via source
                     cg.extend_output(
                         [
@@ -1046,9 +958,7 @@ class SideEffects:
                         ]
                     )
                 elif isinstance(
-                    var,
-                    variables.UserDefinedListVariable,
-                    # pyrefly: ignore [bad-argument-type]
+                    var, variables.UserDefinedListVariable
                 ) and self.is_modified(var._list_vt):
                     # Update the list to the updated items. Be careful in
                     # calling the list methods and not the overridden methods.
@@ -1065,7 +975,6 @@ class SideEffects:
                         ]
                     )
 
-                    # pyrefly: ignore [bad-argument-type]
                     cg(var._list_vt, allow_cache=False)  # Don't codegen via source
                     cg.extend_output(
                         [
@@ -1166,7 +1075,7 @@ class SideEffects:
                     cg.pop_top()
             elif isinstance(var, variables.RandomVariable):
                 # set correct random seed state
-                def gen_fn() -> None:
+                def gen_fn():
                     cg(var.source)  # type: ignore[attr-defined]
                     cg.load_attr("setstate")
 
@@ -1186,7 +1095,7 @@ class SideEffects:
         for suffix in reversed(suffixes):
             cg.extend_output(suffix)
 
-    def is_empty(self) -> bool:
+    def is_empty(self):
         return not (
             any(map(self.is_modified, self.id_to_variable.values()))
             or self.tensor_hooks
@@ -1194,15 +1103,13 @@ class SideEffects:
             or self.tensor_hooks
         )
 
-    def clear(self) -> None:
+    def clear(self):
         self.keepalive.clear()
         self.id_to_variable.clear()
 
 
 @contextlib.contextmanager
-def allow_side_effects_under_checkpoint(
-    tx: "InstructionTranslatorBase",
-) -> Generator[None, None, None]:
+def allow_side_effects_under_checkpoint(tx: "InstructionTranslator"):
     assert tx.output.current_tracer.under_activation_checkpoint
     orig_val = tx.output.current_tracer.allow_side_effects_under_checkpoint
     try:
@@ -1213,9 +1120,7 @@ def allow_side_effects_under_checkpoint(
 
 
 @contextlib.contextmanager
-def allow_externally_visible_side_effects_in_subtracer(
-    tx: "InstructionTranslatorBase",
-) -> Generator[None, None, None]:
+def allow_externally_visible_side_effects_in_subtracer(tx: "InstructionTranslator"):
     orig_val = tx.output.current_tracer.unsafe_allow_externally_visible_side_effects
     try:
         tx.output.current_tracer.unsafe_allow_externally_visible_side_effects = True
@@ -1225,9 +1130,7 @@ def allow_externally_visible_side_effects_in_subtracer(
 
 
 @contextlib.contextmanager
-def disallow_side_effects_in_generator(
-    tx: "InstructionTranslatorBase",
-) -> Generator[None, None, None]:
+def disallow_side_effects_in_generator(tx: "InstructionTranslator"):
     orig_val = tx.output.current_tracer.is_reconstructing_generator
     try:
         tx.output.current_tracer.is_reconstructing_generator = True

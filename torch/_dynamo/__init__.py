@@ -10,14 +10,7 @@ seamlessly optimize PyTorch programs, including those using modern Python featur
 
 import torch
 
-from . import (
-    aot_compile,
-    config,
-    convert_frame,
-    eval_frame,
-    functional_export,
-    resume_execution,
-)
+from . import config, convert_frame, eval_frame, resume_execution
 from .backends.registry import list_backends, lookup_backend, register_backend
 from .callback import callback_handler, on_compile_end, on_compile_start
 from .code_context import code_context
@@ -26,13 +19,10 @@ from .decorators import (
     allow_in_graph,
     assume_constant_result,
     disable,
-    disable_nested_graph_breaks,
     disallow_in_graph,
     dont_skip_tracing,
-    error_on_graph_break,
     forbid_in_graph,
     graph_break,
-    is_dynamo_disable_recursive,
     mark_dynamic,
     mark_static,
     mark_static_address,
@@ -42,7 +32,6 @@ from .decorators import (
     run,
     set_stance,
     skip_frame,
-    step_unsupported,
     substitute_in_graph,
 )
 from .eval_frame import (
@@ -56,19 +45,11 @@ from .eval_frame import (
     OptimizedModule,
     reset_code,
 )
-
-# pyrefly: ignore [deprecated]
 from .external_utils import is_compiling
 from .mutation_guard import GenerationTracker
 from .pgo import reset_code_state
 from .symbolic_convert import TensorifyState
-from .utils import (
-    graph_break_reasons,
-    guard_failures,
-    orig_code_map,
-    register_hook_for_recompile_user_context,
-    reset_frame_count,
-)
+from .utils import graph_break_reasons, guard_failures, orig_code_map, reset_frame_count
 
 
 # Register polyfill functions
@@ -78,19 +59,11 @@ from .polyfills import loader as _  # usort: skip # noqa: F401
 __all__ = [
     "allow_in_graph",
     "assume_constant_result",
-    "config",
-    "disable",
-    "disable_nested_graph_breaks",
     "disallow_in_graph",
     "dont_skip_tracing",
-    "export",
-    "explain",
     "forbid_in_graph",
+    "substitute_in_graph",
     "graph_break",
-    "is_compiling",
-    "is_dynamo_disable_recursive",
-    "list_backends",
-    "lookup_backend",
     "mark_dynamic",
     "maybe_mark_dynamic",
     "mark_static",
@@ -98,17 +71,21 @@ __all__ = [
     "nonstrict_trace",
     "optimize",
     "optimize_assert",
-    "OptimizedModule",
     "patch_dynamo_config",
-    "register_backend",
-    "replay",
-    "reset",
-    "run",
-    "error_on_graph_break",
-    "set_stance",
     "skip_frame",
-    "step_unsupported",
-    "substitute_in_graph",
+    "export",
+    "explain",
+    "run",
+    "replay",
+    "disable",
+    "set_stance",
+    "reset",
+    "OptimizedModule",
+    "is_compiling",
+    "register_backend",
+    "list_backends",
+    "lookup_backend",
+    "config",
 ]
 
 # allowlist this for weights_only load of NJTs
@@ -157,6 +134,7 @@ def reset() -> None:
         GenerationTracker.clear()
         TensorifyState.clear()
         torch._dynamo.utils.warn_once_cache.clear()
+        torch._dynamo.utils.user_obj_id_to_weakref.clear()
         torch._C._autograd._saved_tensors_hooks_set_tracing(False)
 
 

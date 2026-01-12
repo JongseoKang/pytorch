@@ -1,4 +1,3 @@
-#include <c10/util/Exception.h>
 #include <torch/csrc/dynamo/extra_state.h>
 
 #include <torch/csrc/dynamo/cache_entry.h>
@@ -12,11 +11,6 @@
 #define _PyCode_GetExtra PyUnstable_Code_GetExtra
 #define _PyCode_SetExtra PyUnstable_Code_SetExtra
 #endif
-
-namespace {
-// Short-term fix for: https://github.com/pytorch/pytorch/issues/166926
-bool use_lru = true;
-} // namespace
 
 Py_ssize_t extra_index = -1;
 
@@ -158,8 +152,8 @@ void lookup(
   for (CacheEntry& cache_entry : extra_state->cache_entry_list) {
     // Check backend. Py_False means run only mode.
 
-    bool valid = backend == Py_False ||
-        backend_match(cache_entry.backend.ptr(), backend);
+    bool valid =
+        backend == Py_False || backend_match(cache_entry.backend, backend);
 
     if (valid) {
       try {
@@ -195,9 +189,7 @@ void lookup(
     ++index;
   }
   if (found) {
-    if (use_lru) {
-      extra_state->move_to_front(found);
-    }
+    extra_state->move_to_front(found);
     *maybe_cached_code = found->code.ptr();
     *trace_annotation = found->trace_annotation.c_str();
     return;
@@ -209,14 +201,8 @@ CacheEntry* create_cache_entry(
     ExtraState* extra_state,
     PyObject* guarded_code,
     PyObject* backend) {
-  std::list<CacheEntry>::iterator new_iter;
-  if (use_lru) {
-    extra_state->cache_entry_list.emplace_front(guarded_code, backend);
-    new_iter = extra_state->cache_entry_list.begin();
-  } else {
-    extra_state->cache_entry_list.emplace_back(guarded_code, backend);
-    new_iter = std::prev(extra_state->cache_entry_list.end());
-  }
+  extra_state->cache_entry_list.emplace_front(guarded_code, backend);
+  auto new_iter = extra_state->cache_entry_list.begin();
   new_iter->_owner = extra_state;
   new_iter->_owner_loc = new_iter;
   // Set guard_manager references to extra_state and CacheEntry
@@ -246,8 +232,9 @@ py::list _debug_get_cache_entry_list(const py::handle& code_obj) {
 
 PrecompileEntry::PrecompileEntry(py::object gm, py::object c)
     : guard_manager(std::move(gm)), code(std::move(c)) {
-  TORCH_CHECK(
-      PyCode_Check(code.ptr()), "Expecting CodeType from PrecompileEntry.");
+  if (!PyCode_Check(code.ptr())) {
+    throw std::runtime_error("Expecting CodeType from PrecompileEntry.");
+  }
   root_mgr =
       torch::dynamo::convert_to_root_guard_manager(guard_manager.attr("root"));
 }
@@ -280,27 +267,4 @@ void _load_precompile_entry(
   auto entry =
       PrecompileEntry(std::move(guard_manager), std::move(dynamo_code));
   extra->precompile_entries.push_back(std::move(entry));
-}
-
-void _set_lru_cache(py::object boolean) {
-  if (py::cast<bool>(boolean)) {
-    use_lru = true;
-  } else {
-    use_lru = false;
-  }
-}
-
-py::list _debug_get_precompile_entries(const py::handle& code_obj) {
-  if (!py::isinstance(code_obj, py::module::import("types").attr("CodeType"))) {
-    throw py::type_error("expected a code object!");
-  }
-  PyCodeObject* code = (PyCodeObject*)code_obj.ptr();
-  ExtraState* extra = get_extra_state(code);
-  py::list result;
-  if (extra != nullptr) {
-    for (PrecompileEntry& e : extra->precompile_entries) {
-      result.append(py::cast(e, py::return_value_policy::reference));
-    }
-  }
-  return result;
 }
