@@ -35,6 +35,10 @@ log = logging.getLogger(__name__)
 aten = torch.ops.aten
 
 
+def _is_integer_bmm_dot_input(mat):
+    return mat.get_dtype() in (torch.int8, torch.uint8, torch.int32)
+
+
 @SymbolicGridFn
 def bmm_grid(b, m, n, meta, *, cdiv):
     return (cdiv(m, meta["BLOCK_M"]) * cdiv(n, meta["BLOCK_N"]), b, 1)
@@ -80,14 +84,8 @@ bmm_template = TritonTemplate(
 
     rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    if (stride_am == 1 and stride_ak == M) or (stride_am == K and stride_ak == 1):
-        ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
-    else:
-        ram = rm % M
-    if (stride_bk == 1 and stride_bn == K) or (stride_bk == N and stride_bn == 1):
-        rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
-    else:
-        rbn = rn % N
+    ram = rm % M
+    rbn = rn % N
 
     rk = tl.arange(0, BLOCK_K)
 
@@ -98,12 +96,12 @@ bmm_template = TritonTemplate(
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=ACC_TYPE)
     for k in range(K, 0, -BLOCK_K):
         if EVEN_K:
-            a = tl.load(A)
-            b = tl.load(B)
+            a = tl.load(A){% if CAST_A_TO_INT8 %}.to(tl.int8){% endif %}
+            b = tl.load(B){% if CAST_B_TO_INT8 %}.to(tl.int8){% endif %}
         else:
-            a = tl.load(A, mask=rk[None, :] < k, other=0.)
-            b = tl.load(B, mask=rk[:, None] < k, other=0.)
-        acc += tl.dot(a, b, allow_tf32=ALLOW_TF32)
+            a = tl.load(A, mask=rk[None, :] < k, other=0.){% if CAST_A_TO_INT8 %}.to(tl.int8){% endif %}
+            b = tl.load(B, mask=rk[:, None] < k, other=0.){% if CAST_B_TO_INT8 %}.to(tl.int8){% endif %}
+        acc += tl.dot(a, b, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)
         A += BLOCK_K * stride_ak
         B += BLOCK_K * stride_bk
 
@@ -200,26 +198,46 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
         aten_func = aten_bmm.bind((mat1, mat2), layout)
 
     # options to tune from
-    choices = [aten_func] if use_aten_gemm_kernels() else []
+    integer_dot_inputs = _is_integer_bmm_dot_input(mat1) and _is_integer_bmm_dot_input(
+        mat2
+    )
+    cast_a_to_int8 = _is_integer_bmm_dot_input(mat1)
+    cast_b_to_int8 = _is_integer_bmm_dot_input(mat2)
+    choices = [aten_func] if use_aten_gemm_kernels() and not integer_dot_inputs else []
 
     device_type = ir.get_device_type(mat1)
-    bmm_configs = V.choices.get_base_mm_configs(device_type)
-
     dtype = mat1.get_dtype()
-    if use_triton_template(layout):
+    bmm_configs = (
+        V.choices.get_int8_mm_configs(device_type)
+        if integer_dot_inputs
+        else V.choices.get_base_mm_configs(device_type)
+    )
+    if use_triton_template(layout, enable_int32=integer_dot_inputs):
         # TODO: add out_dtype support for Triton Template
         assert out_dtype is None, "out_dtype is not supported for Triton"
         for config in bmm_configs(
             m,
             n,
             k,
-            **mm_config_kwargs(device_type, _is_large_block_for_cpu, dtype.itemsize),
+            **mm_config_kwargs(
+                device_type,
+                _is_large_block_for_cpu,
+                None if integer_dot_inputs else dtype.itemsize,
+            ),
         ):
             bmm_template.maybe_append_choice(
                 choices,
                 input_nodes=(mat1, mat2),
                 layout=layout,
-                **mm_options(config, m, n, k, layout),
+                **mm_options(
+                    config,
+                    m,
+                    n,
+                    k,
+                    layout,
+                    cast_a_to_int8=cast_a_to_int8,
+                    cast_b_to_int8=cast_b_to_int8,
+                ),
             )
     _, is_nonzero = _is_static_problem(layout)
     batch_stride_largest = is_batch_stride_largest(mat1, mat2, layout)

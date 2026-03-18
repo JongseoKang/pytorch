@@ -565,6 +565,8 @@ class CPUDeviceBenchmarkMixin:
         *input_tensors: torch.Tensor,
         out: Optional[torch.Tensor] = None,
     ) -> float:
+        if config.cpu_backend == "triton_chipyard":
+            return benchmarker.benchmark_cpu(fn, warmup=0)
         return benchmarker.benchmark_cpu(fn)
 
 
@@ -620,6 +622,34 @@ class TritonBenchmarkRequest(BenchmarkRequest):
         if "warmup" in inspect.signature(run_method).parameters:
             warmup_arg["warmup"] = False
 
+        input_tensors_for_run = input_tensors
+        if out.device.type == "cpu" and config.cpu_backend == "triton_chipyard":
+            autotuner = run_method.__self__
+            if not autotuner.launchers:
+                autotuner.precompile()
+            if autotuner.launchers:
+                launcher = autotuner.launchers[0]
+                positional_params = [
+                    param
+                    for param in inspect.signature(launcher).parameters.values()
+                    if param.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    )
+                ]
+                if positional_params and positional_params[-1].name == "stream":
+                    launcher_arg_count = len(positional_params) - 1
+                    expected_input_count = launcher_arg_count - 1 - len(extra_args)
+                    if 0 <= expected_input_count <= len(input_tensors):
+                        input_tensors_for_run = input_tensors[:expected_input_count]
+                    else:
+                        autotuning_log.debug(
+                            "chipyard benchmark arg mismatch: launcher expects %d tensor inputs, got %d; keeping all inputs",
+                            expected_input_count,
+                            len(input_tensors),
+                        )
+
         if out.device.type == "cpu":
             stream = 0
         else:
@@ -635,7 +665,7 @@ class TritonBenchmarkRequest(BenchmarkRequest):
         ):
             return functools.partial(
                 run_method,
-                *input_tensors,
+                *input_tensors_for_run,
                 out,
                 *extra_args,
                 **warmup_arg,
@@ -644,7 +674,7 @@ class TritonBenchmarkRequest(BenchmarkRequest):
         else:
             return functools.partial(
                 run_method,
-                *input_tensors,
+                *input_tensors_for_run,
                 out,
                 *extra_args,
                 **warmup_arg,

@@ -219,6 +219,35 @@ def get_static_input_idxs(num_fixed: int) -> list[int]:
     return context.fw_metadata.static_input_indices
 
 
+def _is_materialized_lifted_tensor(value: Any) -> bool:
+    fake_tensor_type = getattr(torch._subclasses, "FakeTensor", ())
+    return (
+        isinstance(value, torch.Tensor)
+        and value.device.type != "meta"
+        and not isinstance(value, fake_tensor_type)
+    )
+
+
+def _materialized_lifted_tensors(values: Any) -> tuple[torch.Tensor, ...]:
+    return tuple(
+        value for value in (values or ()) if _is_materialized_lifted_tensor(value)
+    )
+
+
+def _preserved_tracing_context_lifted_tensors() -> tuple[torch.Tensor, ...]:
+    tracing_context = torch._guards.TracingContext.try_get()
+    if tracing_context is None:
+        return ()
+
+    for attr_name in ("params_flat", "params_flat_unwrap_subclasses"):
+        preserved = _materialized_lifted_tensors(
+            getattr(tracing_context, attr_name, ()) or ()
+        )
+        if preserved:
+            return preserved
+    return ()
+
+
 def record_original_output_strides(gm: GraphModule) -> None:
     output_node = gm.graph.find_nodes(op="output")[0]
     output_strides = []
@@ -685,6 +714,7 @@ def with_fresh_cache_if_config() -> Generator[None, None, None]:
 class _CompileFxKwargs(TypedDict, total=False):
     cudagraphs: Optional[BoxedBool]
     static_input_idxs: Sequence[int]
+    lifted_input_tensors: Sequence[torch.Tensor]
     is_backward: bool
     graph_id: Optional[int]
     cpp_wrapper: bool
@@ -711,6 +741,7 @@ def compile_fx_inner(
 ) -> OutputCode:
     kwargs.setdefault("cudagraphs", None)
     kwargs.setdefault("static_input_idxs", ())
+    kwargs.setdefault("lifted_input_tensors", ())
     kwargs.setdefault("is_backward", False)
     kwargs.setdefault("graph_id", None)
     kwargs.setdefault("cpp_wrapper", False)
@@ -1127,6 +1158,9 @@ class _InProcessFxCompile(FxCompile):
         assert "cudagraphs" in graph_kwargs and graph_kwargs["cudagraphs"] is not None
         cudagraphs: BoxedBool = graph_kwargs["cudagraphs"]
         static_input_idxs: Sequence[int] = graph_kwargs.get("static_input_idxs", ())
+        graph_lifted_input_tensors: Sequence[torch.Tensor] = graph_kwargs.get(
+            "lifted_input_tensors", ()
+        )
         is_backward: bool = graph_kwargs.get("is_backward", False)
         graph_id: Optional[int] = graph_kwargs.get("graph_id", None)
         cpp_wrapper: bool = graph_kwargs.get("cpp_wrapper", False)
@@ -1135,6 +1169,18 @@ class _InProcessFxCompile(FxCompile):
         extern_node_serializer: Optional[Callable[[list[ExternKernelNode]], Any]] = (
             graph_kwargs.get("extern_node_serializer", None)
         )
+        tracing_context = torch._guards.TracingContext.try_get()
+        preserved_lifted_input_tensors = _materialized_lifted_tensors(
+            graph_lifted_input_tensors
+        )
+        if not preserved_lifted_input_tensors and tracing_context is not None:
+            preserved_lifted_input_tensors = _preserved_tracing_context_lifted_tensors()
+        if not preserved_lifted_input_tensors and static_input_idxs:
+            preserved_lifted_input_tensors = _materialized_lifted_tensors(
+                tensor
+                for index, tensor in enumerate(example_inputs)
+                if index in static_input_idxs
+            )
 
         with (
             _WaitCounter("pytorch.wait_counter.actual_codegen_and_compile").guard(),
@@ -1337,6 +1383,8 @@ class _InProcessFxCompile(FxCompile):
                         is_inference=is_inference,
                         is_backward=is_backward,
                         is_const_graph=True,
+                        static_input_idxs=(),
+                        lifted_input_tensors=(),
                     )
                     with V.set_graph_handler(const_graph):
                         assert cpp_wrapper, "AOT mode only supports C++ wrapper"
@@ -1367,6 +1415,8 @@ class _InProcessFxCompile(FxCompile):
                     ),
                     const_module=const_graph,
                     inputs_to_check=inputs_to_check,
+                    static_input_idxs=static_input_idxs,
+                    lifted_input_tensors=preserved_lifted_input_tensors,
                 )
                 metrics_helper = metrics.CachedMetricsHelper()
 
@@ -2090,10 +2140,16 @@ def compile_fx(
 
     # Do the actual work
 
+    real_inputs_context = (
+        V.set_real_inputs(example_inputs_)
+        if config.cpu_backend == "triton_chipyard"
+        else contextlib.nullcontext()
+    )
     with (
         _use_lazy_graph_module(dynamo_config.use_lazy_graph_module),
         enable_python_dispatcher(),
         torch.fx.traceback.preserve_node_meta(config.trace.enabled),
+        real_inputs_context,
     ):
         # Pre-grad passes cannot be run if we weren't given a GraphModule.
         # Dynamo will always produce a GraphModule, but this handles cases
@@ -2152,6 +2208,33 @@ def compile_fx(
         assert not config._raise_error_for_testing
 
         num_example_inputs = len(example_inputs_)
+        preserved_model_lifted_input_tensors: tuple[torch.Tensor, ...] = ()
+        if isinstance(model_, torch.nn.Module):
+            preserved_model_lifted_input_tensors = _materialized_lifted_tensors(
+                tensor
+                for _name, tensor in itertools.chain(
+                    model_.named_parameters(remove_duplicate=False),
+                    model_.named_buffers(remove_duplicate=False),
+                )
+            )
+        if not preserved_model_lifted_input_tensors:
+            preserved_model_lifted_input_tensors = (
+                _preserved_tracing_context_lifted_tensors()
+            )
+        if not preserved_model_lifted_input_tensors:
+            tracing_context = torch._guards.TracingContext.try_get()
+            static_input_idxs = tuple(
+                getattr(getattr(tracing_context, "fw_metadata", None), "static_input_indices", ())
+                or ()
+            )
+            if static_input_idxs:
+                preserved_model_lifted_input_tensors = (
+                    _materialized_lifted_tensors(
+                        tensor
+                        for index, tensor in enumerate(example_inputs_)
+                        if index in static_input_idxs
+                    )
+                )
 
         # Although cudagraphs may have been enabled via config, various
         # conditions (which are tested within the bowels of Inductor) may
@@ -2185,7 +2268,16 @@ def compile_fx(
                 fixed = torch._inductor.utils.num_fw_fixed_arguments(
                     num_example_inputs, len(example_inputs)
                 )
-
+                static_input_idxs = get_static_input_idxs(fixed)
+                lifted_input_tensors = preserved_model_lifted_input_tensors
+                if len(lifted_input_tensors) != len(static_input_idxs):
+                    lifted_input_tensors = _preserved_tracing_context_lifted_tensors()
+                if len(lifted_input_tensors) != len(static_input_idxs):
+                    lifted_input_tensors = _materialized_lifted_tensors(
+                        tensor
+                        for index, tensor in enumerate(example_inputs)
+                        if index in static_input_idxs
+                    )
                 model_outputs_node = output_node(gm)
                 if config.keep_output_stride:
                     model_outputs = pytree.arg_tree_leaves(*model_outputs_node.args)
@@ -2250,7 +2342,8 @@ def compile_fx(
                 return inner_compile(
                     gm,
                     example_inputs,
-                    static_input_idxs=get_static_input_idxs(fixed),
+                    static_input_idxs=static_input_idxs,
+                    lifted_input_tensors=lifted_input_tensors,
                     cudagraphs=cudagraphs,
                     graph_id=graph_id,
                     is_inference=is_inference,

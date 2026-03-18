@@ -12,6 +12,7 @@ from typing import Any, Optional, Union
 import sympy
 
 import torch
+from torch._inductor import config
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._pytree import tree_map
@@ -144,6 +145,10 @@ def get_float32_precision():
         return "'ieee'"
     else:
         return "'tf32'"
+
+
+def _is_integer_flex_attention_dot_input(t: TensorBox) -> bool:
+    return t.get_dtype() in (torch.int8, torch.uint8, torch.int32)
 
 
 def zeros_and_scatter_lowering(shape: list[int], indices, values):
@@ -474,6 +479,9 @@ compute_flex_attention = r"""
     {%- else %}
         q = load_checked_block(Q_block_ptr, IS_DIVISIBLE, SAFE_HEAD_DIM)
     {%- endif %}
+    {%- if QK_INT_DOT %}
+    q = q.to(tl.int8)
+    {%- endif %}
 
     # ~~~~~~~~~~~~~~ normal blocks ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     # We don't know anything "special" about these blocks, so we need to apply
@@ -613,7 +621,7 @@ def forward_inner(
     SPARSE_KV_MULTIPLE: tl.constexpr = (SPARSE_KV_BLOCK_SIZE // BLOCK_N)
     RCP_LN2: tl.constexpr = 1.44269504
 
-    if PRESCALE_QK:
+    if PRESCALE_QK and not QK_INT_DOT:
         q = (q * SM_SCALE * RCP_LN2).to(MATMUL_PRECISION)
 
     # loop over k, v and update accumulator until block_n_end
@@ -703,7 +711,13 @@ def forward_block_mn(
     if USE_TMA:
         k = tl.trans(k)
     # -- compute qk ---
+    {%- if QK_INT_DOT %}
+    k = k.to(tl.int8)
+    qk = tl.dot(q, k, out_dtype=tl.int32)
+    qk = qk.to(tl.float32)
+    {%- else %}
     qk = tl.dot(q, k, input_precision=FLOAT32_PRECISION) # TODO: use cuda matmul when q_len <= 2.
+    {%- endif %}
     if not PRESCALE_QK:
         qk *= SM_SCALE
     # ~~~~~~~~~~~~~~~~~~~ Apply score modification  ~~~~~~~~~~~~~~~~~~~
@@ -773,7 +787,11 @@ def forward_block_mn(
     {%- else %}
     v = load_checked_block(V_block_ptr, IS_DIVISIBLE, SAFE_HEAD_DIM)
     {%- endif %}
+    {%- if USE_FP32_PV_DOT %}
+    acc = tl.dot(p.to(tl.float32), v.to(tl.float32), acc, input_precision=FLOAT32_PRECISION)
+    {%- else %}
     acc = tl.dot(p.to(MATMUL_PRECISION), v, acc, input_precision=FLOAT32_PRECISION)
+    {%- endif %}
 
     # -- update m_i
     m_i = m_ij
@@ -1290,7 +1308,7 @@ def flex_attention(
     score_mod_other_buffers,
     mask_mod_other_buffers,
 ):
-    if query.get_device().type == "cpu":
+    if query.get_device().type == "cpu" and config.cpu_backend != "triton_chipyard":
         return lower_cpu(
             query,
             key,
@@ -1303,7 +1321,7 @@ def flex_attention(
             mask_mod_other_buffers,
         )
 
-    # below is cuda path if device is not cpu
+    # below is the Triton template path for CUDA and triton_chipyard CPU
     # tl.dot does not support embedding size less than 16
     small_dqk = V.graph.sizevars.evaluate_expr(sympy.Lt(query.get_size()[-1], 16))
     small_dv = V.graph.sizevars.evaluate_expr(sympy.Lt(value.get_size()[-1], 16))
@@ -1474,7 +1492,9 @@ def flex_attention(
 
     dtype = query.get_dtype()
     head_dim = V.graph.sizevars.evaluate_static_shape(query.get_size()[-1])
-    configs = V.choices.get_flex_attention_fwd_configs(head_dim, dtype)
+    configs = V.choices.get_flex_attention_fwd_configs(
+        head_dim, dtype, device_type=query.get_device().type
+    )
 
     # Mark SPARSE_KV_BLOCK_SIZE & SPARSE_Q_BLOCK_SIZE as static shapes and add guards.
     SPARSE_KV_BLOCK_SIZE = V.graph.sizevars.evaluate_static_shape(SPARSE_KV_BLOCK_SIZE)
@@ -1484,6 +1504,15 @@ def flex_attention(
     # because they're implicitly added by the score_mod function
     # We do need to explicitly pass it in for autotuning though.
     original_kernel_options = kernel_options.copy()
+    qk_int_dot = _is_integer_flex_attention_dot_input(
+        query
+    ) and _is_integer_flex_attention_dot_input(key)
+    use_fp32_pv_dot = qk_int_dot or _is_integer_flex_attention_dot_input(value)
+    if qk_int_dot:
+        # Integer q/k must be scaled after tl.dot() so the dot can stay int8->int32.
+        original_kernel_options["PRESCALE_QK"] = False
+    original_kernel_options.setdefault("QK_INT_DOT", qk_int_dot)
+    original_kernel_options.setdefault("USE_FP32_PV_DOT", use_fp32_pv_dot)
     # Default config for warp specialization
     num_consumer_groups, num_buffers_warp_spec = 0, 0
 
@@ -2592,7 +2621,9 @@ def flex_attention_backward(*args, **kwargs):
 
     dtype = query.get_dtype()
     head_dim = V.graph.sizevars.evaluate_static_shape(query.get_size()[-1])
-    configs = V.choices.get_flex_attention_bwd_configs(head_dim, dtype)
+    configs = V.choices.get_flex_attention_bwd_configs(
+        head_dim, dtype, device_type=query.get_device().type
+    )
 
     # Default config for warp specialization
     num_consumer_groups, num_buffers_warp_spec = 0, 0

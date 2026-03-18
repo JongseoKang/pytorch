@@ -764,11 +764,15 @@ class CachingAutotuner(KernelInterface):
         # control over the kernel code; (ii) there is empirical evidence that
         # for some (complicated) custom Triton kernels, a register-spilling
         # config may yield the best latency.
-        if not self.custom_kernel and launcher.n_spills > self.inductor_meta.get(
+        n_spills = getattr(launcher, "n_spills", None)
+        if n_spills is None:
+            n_spills = 0
+
+        if not self.custom_kernel and n_spills > self.inductor_meta.get(
             "spill_threshold", 16
         ):
             log.debug(
-                "Skip config %s because of register spilling: %d",
+                "Skip config %s because of register spilling: %s",
                 launcher.config,
                 launcher.n_spills,
             )
@@ -799,6 +803,8 @@ class CachingAutotuner(KernelInterface):
             return do_bench_using_profiling(kernel_call, warmup=10, rep=40)
 
         if self.device_props.type == "cpu":
+            if torch._inductor.config.cpu_backend == "triton_chipyard":
+                return benchmarker.benchmark_cpu(kernel_call, warmup=0)
             return benchmarker.benchmark_cpu(kernel_call)
 
         return benchmarker.benchmark_gpu(kernel_call, rep=40)
@@ -943,7 +949,7 @@ class CachingAutotuner(KernelInterface):
                 log.debug("Benchmark all input configs for %s, get:", self.fn.__name__)
                 for k, v in timings.items():
                     log.debug(
-                        "%s: %f, nreg %d, nspill %d, #shared-mem %s",
+                        "%s: %f, nreg %d, nspill %s, #shared-mem %s",
                         k.config,
                         v,
                         k.n_regs,
@@ -967,7 +973,7 @@ class CachingAutotuner(KernelInterface):
         # log the best config
         launcher = self.launchers[0]
         log.debug(
-            "Best config for %s: %s: %f, nreg %d, nspill %d, #shared-mem %s",
+            "Best config for %s: %s: %f, nreg %d, nspill %s, #shared-mem %s",
             self.fn.__name__,
             launcher.config,
             timings[launcher],
@@ -1062,7 +1068,7 @@ class CachingAutotuner(KernelInterface):
 
             out = self.bench(launcher, *args, **kwargs)
             log.debug(
-                "COORDESC: %s: %f, nreg %d, nspill %d, #shared-mem %d",
+                "COORDESC: %s: %f, nreg %d, nspill %s, #shared-mem %d",
                 launcher.config,
                 out,
                 launcher.n_regs,
@@ -1551,6 +1557,8 @@ class TritonCompileResult(CompileResult[CompiledKernel]):
         compile_meta = self.compile_meta
         binary = self.kernel
         fn = binary.src.fn
+        if compile_meta.get("device_type") == "cpu":
+            triton_helpers.set_driver_to_cpu()
         binary._init_handles()
         (call_args, def_args, none_args) = self._get_arg_lists(
             fn.arg_names, fn.constexprs
