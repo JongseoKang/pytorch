@@ -49,7 +49,16 @@ def acc_type(dtype):
     return f"tl.{dtype}".replace("torch.", "")
 
 
-def mm_options(config, sym_m, sym_n, sym_k, layout):
+def mm_options(
+    config,
+    sym_m,
+    sym_n,
+    sym_k,
+    layout,
+    *,
+    cast_a_to_int8: bool = False,
+    cast_b_to_int8: bool = False,
+):
     """
     Common options to matmul triton templates.
     """
@@ -65,6 +74,8 @@ def mm_options(config, sym_m, sym_n, sym_k, layout):
         EVEN_K=even_k_symbolic,
         ALLOW_TF32=allow_tf32,
         USE_FAST_ACCUM=False,  # Option for _scaled_mm
+        CAST_A_TO_INT8=cast_a_to_int8,
+        CAST_B_TO_INT8=cast_b_to_int8,
         ACC_TYPE=acc_type(layout.dtype),
         num_stages=config.num_stages,
         num_warps=config.num_warps,

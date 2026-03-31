@@ -110,6 +110,10 @@ if TYPE_CHECKING:
     _T = TypeVar("_T")
 
 log = logging.getLogger(__name__)
+
+
+def _masked_load_other_value(dtype: torch.dtype) -> Union[int, float]:
+    return 0 if dtype in (torch.int8, torch.uint8, torch.int16, torch.uint16, torch.int32, torch.int64, torch.bool) else 0.0
 perf_hint_log = torch._logging.getArtifactLogger(__name__, "perf_hints")
 schedule_log = torch._logging.getArtifactLogger(__name__, "schedule")
 fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
@@ -1783,12 +1787,186 @@ class TritonSharedKernelOverrides(TritonKernelOverrides):
     ceil = TritonSharedOverrides.__dict__['ceil']
 
 
+class TritonChipyardOverrides(TritonOverrides):
+    _LOG_E_10 = 2.3025850929940456840179914546844
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def exp(x):
+        return f"tl.exp({x})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def exp2(x):
+        return f"tl.exp2({x})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def expm1(x):
+        return f"(tl.exp({x}) - 1.0)"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def sqrt(x):
+        return f"tl.sqrt({x})"
+
+    # todo: lgamma
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def erf(x):
+        return f"tl.erf({x})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def cosh(x):
+        return f"((tl.exp({x}) + tl.exp(-({x}))) * 0.5)"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def sinh(x):
+        return f"((tl.exp({x}) - tl.exp(-({x}))) * 0.5)"
+
+    #todo: acos
+    #todo: acosh
+    #todo: asin
+    #todo: asinh
+    #todo: atan2
+    #todo: atan
+    #todo: atanh
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def copysign(x, y):
+        return f"tl.where(({y}) < 0, -tl.abs({x}), tl.abs({x}))"
+
+    #todo: erfc
+    #todo: arfinv
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def hypot(x, y):
+        return f"tl.sqrt(({x})*({x}) + ({y})*({y}))"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def log10(x):
+        return f"(tl.log({x}) / {TritonChipyardOverrides._LOG_E_10})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def log2(x):
+        return f"tl.log2({x})"
+
+    #todo: nextafter
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def rsqrt(x):
+        return f"tl.rsqrt({x})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def log1p(x):
+        return f"tl.log(({x}) + 1.0)"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def tan(x):
+        return f"(tl.sin({x}) / tl.cos({x}))"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def tanh(x):
+        return f"((1.0 - tl.exp(-2.0*({x}))) / (1.0 + tl.exp(-2.0*({x}))))"
+
+    @staticmethod
+    def signbit(x, dtype=None):
+        return f"({x} < 0)"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def fmod(a, b):
+        # fmod(a, b) ~= a - floor(a/b) * b
+        return f"({a}) - tl.floor(({a}) / ({b})) * ({b})"
+
+    #todo: pow
+    #todo: isinf
+    #todo: isnan
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def round(x):
+        return f"tl.where(({x}) >= 0, tl.floor(({x}) + 0.5), tl.ceil(({x}) - 0.5))"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def floor(x):
+        return f"tl.floor({x})"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def trunc(x):
+        # trunc(x) = floor(x) for x >= 0 else ceil(x)
+        return f"tl.where(({x}) >= 0, tl.floor({x}), tl.ceil({x}))"
+
+    @staticmethod
+    @maybe_upcast_float32()
+    def ceil(x):
+        return f"tl.ceil({x})"
+
+
+class TritonChipyardKernelOverrides(TritonKernelOverrides):
+    exp = TritonChipyardOverrides.__dict__['exp']
+    exp2 = TritonChipyardOverrides.__dict__['exp2']
+    expm1 = TritonChipyardOverrides.__dict__['expm1']
+    sqrt = TritonChipyardOverrides.__dict__['sqrt']
+    erf = TritonChipyardOverrides.__dict__['erf']
+    cosh = TritonChipyardOverrides.__dict__['cosh']
+    sinh = TritonChipyardOverrides.__dict__['sinh']
+    #todo: acos
+    #todo: acosh
+    #todo: asin
+    #todo: asinh
+    #todo: atan2
+    #todo: atan
+    #todo: atanh
+    copysign = TritonChipyardOverrides.__dict__['copysign']
+    #todo: erfc
+    #todo: arfinv
+    hypot = TritonChipyardOverrides.__dict__['hypot']
+    log10 = TritonChipyardOverrides.__dict__['log10']
+    log2 = TritonChipyardOverrides.__dict__['log2']
+    #todo: nextafter
+    rsqrt = TritonChipyardOverrides.__dict__['rsqrt']
+    log1p = TritonChipyardOverrides.__dict__['log1p']
+    tan = TritonChipyardOverrides.__dict__['tan']
+    tanh = TritonChipyardOverrides.__dict__['tanh']
+    signbit = TritonChipyardOverrides.__dict__['signbit']
+    fmod = TritonChipyardOverrides.__dict__['fmod']
+    #todo: pow
+    #todo: isinf
+    #todo: isnan
+    round = TritonChipyardOverrides.__dict__['round']
+    floor = TritonChipyardOverrides.__dict__['floor']
+    trunc = TritonChipyardOverrides.__dict__['trunc']
+    ceil = TritonChipyardOverrides.__dict__['ceil']
+
+
 def _use_triton_shared_cpu_overrides() -> bool:
     try:
         dev = V.graph.get_current_device_or_throw()
     except Exception:
         return False
     return dev.type == "cpu" and config.cpu_backend == "triton_shared"
+
+
+def _use_triton_chipyard_cpu_overrides() -> bool:
+    try:
+        dev = V.graph.get_current_device_or_throw()
+    except Exception:
+        return False
+    return dev.type == "cpu" and config.cpu_backend == "triton_chipyard"
 
 
 class TritonKernel(SIMDKernel[TritonCSEVariable]):
@@ -1809,6 +1987,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.fixed_config = fixed_config
         if _use_triton_shared_cpu_overrides():
             self.overrides = TritonSharedKernelOverrides
+        if _use_triton_chipyard_cpu_overrides():
+            self.overrides = TritonChipyardKernelOverrides
         super().__init__(tiling, **kwargs)
         self.cse = TritonCSE(self.newvar_prefix, self.suffix)
         self.post_loop_combine: IndentedBuffer = IndentedBuffer()
@@ -2261,7 +2441,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # workaround https://github.com/triton-lang/triton/issues/2813
             other = ""
         elif other:
-            assert other == ", other=0.0"
+            assert other in (", other=0.0", ", other=0")
             other = f", boundary_check={check!r}, padding_option='zero'"
         else:
             other = f", boundary_check={check!r}"
@@ -2407,11 +2587,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         else:
             ep = ""
 
-        if (has_tmpmask or has_rindex) and indexing.has_mask():
+        if indexing.has_mask():
             if self._load_other:
                 other = f", other={constant_repr(self._load_other)}"
             else:
-                other = ", other=0.0"
+                other = f", other={constant_repr(_masked_load_other_value(V.graph.get_dtype(name)))}"
         else:
             other = ""
 
@@ -4029,6 +4209,23 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         wrapper.write_triton_header_once()
         _, call_args, _, arg_types = self.args.python_argdefs()
         self.add_numel_to_call_args(name, call_args, arg_types)
+        call_triton_meta = self.triton_meta
+        if config.cpu_backend == "triton_chipyard":
+            inplace_aliases: dict[str, str] = {}
+            seen_inplaced: set[int] = set()
+            for inplaced in self.args.inplace_buffers.values():
+                if isinstance(inplaced, RemovedArg):
+                    continue
+                inplaced_id = id(inplaced)
+                if inplaced_id in seen_inplaced:
+                    continue
+                seen_inplaced.add(inplaced_id)
+                other_names = [str(name) for name in inplaced.other_names if name]
+                if len(other_names) >= 2:
+                    inplace_aliases[other_names[-1]] = other_names[-2]
+            if inplace_aliases:
+                call_triton_meta = dict(self.triton_meta)
+                call_triton_meta["chipyard_inplace_aliases"] = inplace_aliases
 
         for ws in self.args.workspace_args:
             wrapper.generate_workspace_allocation(ws)
@@ -4038,7 +4235,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             call_args,
             triton=True,
             arg_types=arg_types,
-            triton_meta=self.triton_meta,
+            triton_meta=call_triton_meta,
         )
 
         for ws in reversed(self.args.workspace_args):

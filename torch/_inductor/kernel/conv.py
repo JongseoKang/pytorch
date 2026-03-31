@@ -29,7 +29,7 @@ from ..utils import (
     use_triton_template,
 )
 from ..virtualized import V
-from .mm_common import mm_config_kwargs
+from .mm_common import acc_type, mm_config_kwargs
 
 
 if TYPE_CHECKING:
@@ -61,11 +61,50 @@ def conv3d_grid(n, c, d, h, w, meta, *, cdiv):
     )
 
 
+@SymbolicGridFn
+def depthwise_conv2d_grid(n, c, h, w, meta, *, cdiv):
+    return (
+        cdiv(n * h * w, meta["BLOCK_M"]),
+        cdiv(c, meta["BLOCK_N"]),
+        1,
+    )
+
+
 def _is_large_block_for_cpu(m, n, k):
     # Thresholds are experimentally determined to reduce Triton CPU compile times
     if m > 256 or n > 256 or k > 256:
         return True
     return m * n * k > 2**17
+
+
+def _uses_int8_conv_accum(x: "TensorBox", weight: "TensorBox") -> bool:
+    int8_dtypes = (torch.int8, torch.uint8)
+    return x.get_dtype() in int8_dtypes and weight.get_dtype() in int8_dtypes
+
+
+def _is_integer_conv_dot_input(t: "TensorBox") -> bool:
+    return t.get_dtype() in (torch.int8, torch.uint8, torch.int32)
+
+
+def _conv_masked_load_other_value(t: "TensorBox"):
+    return 0 if _is_integer_conv_dot_input(t) else 0.0
+
+
+def _is_strict_depthwise_conv2d(
+    x: "TensorBox",
+    *,
+    out_chan: int,
+    in_chan: int,
+    ndim: int,
+    groups: int,
+) -> bool:
+    return (
+        ndim == 2
+        and groups > 1
+        and in_chan == 1
+        and out_chan == groups
+        and V.graph.sizevars.statically_known_equals(x.get_size()[1], groups)
+    )
 
 
 LOOP_BODY_2D = """
@@ -86,14 +125,14 @@ LOOP_BODY_2D = """
             & (idx_x_w < IN_W)[:, None]
             & (idx_x_c < GROUP_IN_C)[None, :]
         )
-        matrix_x = tl.load(x_ptrs, mask=mask_x, other=0.0)
+        matrix_x = tl.load(x_ptrs, mask=mask_x, other={{OTHER_X}}){% if CAST_X_TO_INT8 %}.to(tl.int8){% endif %}
 
         w_ptrs = w_base + (
             (idx_x_c * stride_wc_in)[:, None] + (i * stride_wh) + (j * stride_ww)
         )
         mask_w = (idx_x_c[:, None] < GROUP_IN_C) & (idx_y_c[None, :] < GROUP_OUT_C)
-        matrix_w = tl.load(w_ptrs, mask=mask_w, other=0.0)
-        acc += tl.dot(matrix_x, matrix_w, allow_tf32=ALLOW_TF32)
+        matrix_w = tl.load(w_ptrs, mask=mask_w, other={{OTHER_W}}){% if CAST_W_TO_INT8 %}.to(tl.int8){% endif %}
+        acc = tl.dot(matrix_x, matrix_w, acc, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)
 """
 
 """
@@ -147,7 +186,7 @@ conv2d_template = TritonTemplate(
         W + (group * stride_wc_out * GROUP_OUT_C + idx_y_c * stride_wc_out)[None, :]
     )
 
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=ACC_TYPE)
 
 {% if UNROLL %}
 {% for i in range(KERNEL_H) %}
@@ -192,6 +231,85 @@ conv2d_template = TritonTemplate(
 """,
 )
 
+depthwise_conv2d_template = TritonTemplate(
+    name="depthwise_convolution2d",
+    grid=depthwise_conv2d_grid,
+    source=r"""
+{{def_kernel("X", "W")}}
+    # Tensor dimensions
+    BATCH = {{size("X", 0)}}
+    IN_C = {{size("X", 1)}}
+    IN_H = {{size("X", 2)}}
+    IN_W = {{size("X", 3)}}
+    OUT_C = {{size(None, 1)}}
+    OUT_H = {{size(None, 2)}}
+    OUT_W = {{size(None, 3)}}
+
+    # Strides:
+    stride_xn = {{stride("X", 0)}}
+    stride_xc = {{stride("X", 1)}}
+    stride_xh = {{stride("X", 2)}}
+    stride_xw = {{stride("X", 3)}}
+    stride_wc = {{stride("W", 0)}}
+    stride_wh = {{stride("W", 2)}}
+    stride_ww = {{stride("W", 3)}}
+
+    nhw = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    idx_y_w = nhw % OUT_W
+    nh = nhw // OUT_W
+    idx_y_h = nh % OUT_H
+    idx_n = nh // OUT_H
+    idx_c = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=ACC_TYPE)
+
+{% for i in range(KERNEL_H) %}
+{% for j in range(KERNEL_W) %}
+    idx_x_h = idx_y_h * STRIDE_H + {{i}} * DILATION_H - PADDING_H
+    idx_x_w = idx_y_w * STRIDE_W + {{j}} * DILATION_W - PADDING_W
+
+    x_ptrs = X + (
+        (idx_n * stride_xn)[:, None]
+        + (idx_x_h * stride_xh)[:, None]
+        + (idx_x_w * stride_xw)[:, None]
+        + (idx_c * stride_xc)[None, :]
+    )
+    mask_x = (
+        (idx_n < BATCH)[:, None]
+        & (idx_x_h >= 0)[:, None]
+        & (idx_x_h < IN_H)[:, None]
+        & (idx_x_w >= 0)[:, None]
+        & (idx_x_w < IN_W)[:, None]
+        & (idx_c < IN_C)[None, :]
+    )
+    matrix_x = tl.load(x_ptrs, mask=mask_x, other={{OTHER_X}}){% if CAST_X_TO_INT8 %}.to(tl.int8){% endif %}
+    matrix_x = matrix_x.to(ACC_TYPE)
+
+    w_ptrs = W + idx_c * stride_wc + ({{i}} * stride_wh) + ({{j}} * stride_ww)
+    mask_w = idx_c < OUT_C
+    matrix_w = tl.load(w_ptrs, mask=mask_w, other={{OTHER_W}}){% if CAST_W_TO_INT8 %}.to(tl.int8){% endif %}
+    matrix_w = matrix_w.to(ACC_TYPE)
+
+    acc += matrix_x * matrix_w[None, :]
+{% endfor %}
+{% endfor %}
+
+    mask = (
+        (idx_n < BATCH)[:, None]
+        & (idx_y_h < OUT_H)[:, None]
+        & (idx_y_w < OUT_W)[:, None]
+        & (idx_c < OUT_C)[None, :]
+    )
+    idx_n = idx_n[:, None]
+    idx_c = idx_c[None, :]
+    idx_h = idx_y_h[:, None]
+    idx_w = idx_y_w[:, None]
+
+    # inductor generates a suffix
+    {{store_output(("idx_n", "idx_c", "idx_h", "idx_w"), "acc", "mask")}}
+""",
+)
+
 LOOP_BODY_3D = """
         idx_x_d = d - PADDING_D + idx_y_d * STRIDE_D
         idx_x_h = i - PADDING_H + idx_y_h * STRIDE_H
@@ -214,15 +332,15 @@ LOOP_BODY_3D = """
             & (idx_x_w < IN_W)[:, None]
             & (idx_x_c < GROUP_IN_C)[None, :]
         )
-        matrix_x = tl.load(x_ptrs, mask=mask_x, other=0.0)
+        matrix_x = tl.load(x_ptrs, mask=mask_x, other={{OTHER_X}}){% if CAST_X_TO_INT8 %}.to(tl.int8){% endif %}
 
         w_ptrs = w_base + (
             (idx_x_c * stride_wc_in)[:, None] +
             (d * stride_wd) + (i * stride_wh) + (j * stride_ww)
         )
         mask_w = (idx_x_c[:, None] < GROUP_IN_C) & (idx_y_c[None, :] < GROUP_OUT_C)
-        matrix_w = tl.load(w_ptrs, mask=mask_w, other=0.0)
-        acc += tl.dot(matrix_x, matrix_w, allow_tf32=ALLOW_TF32)
+        matrix_w = tl.load(w_ptrs, mask=mask_w, other={{OTHER_W}}){% if CAST_W_TO_INT8 %}.to(tl.int8){% endif %}
+        acc = tl.dot(matrix_x, matrix_w, acc, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)
 """
 
 conv3d_template = TritonTemplate(
@@ -277,7 +395,7 @@ conv3d_template = TritonTemplate(
         W + (group * stride_wc_out * GROUP_OUT_C + idx_y_c * stride_wc_out)[None, :]
     )
 
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=ACC_TYPE)
 
 {% if UNROLL %}
 {% for d in range(KERNEL_D) %}
@@ -384,9 +502,14 @@ def conv_layout(
         sizes = ir.convert_shape_to_inductor(output.size())
         stride = ir.convert_shape_to_inductor(output.stride())  # type: ignore[assignment]
 
+    output_dtype = (
+        torch.int32
+        if _is_integer_conv_dot_input(x) and _is_integer_conv_dot_input(weight)
+        else x.get_dtype()
+    )
     return ir.FixedLayout(
         x.get_device_or_error(),
-        x.get_dtype(),
+        output_dtype,
         sizes,
         stride,
     )
@@ -398,12 +521,24 @@ def channels_last_order(rank):
     return order
 
 
-def convert_1x1_conv_to_mm(x, weight, bias):
-    # special case for 1x1 convolution, which is actually just a matmul
+def convert_1x1_conv_to_mm(x, weight, bias, *, stride, padding):
+    # Special case for 1x1 convolution: convert it into a matmul over the
+    # sampled spatial positions after applying symmetric padding and stride.
     rank = len(weight.get_size())
     for _ in range(rank - 2):
         weight = L[aten.squeeze](weight, dim=-1)
     weight = L[aten.permute](weight, [1, 0])
+    weight = ir.ExternKernel.require_contiguous(weight)
+
+    if any(padding):
+        pad = []
+        for amount in reversed(padding):
+            pad.extend([amount, amount])
+        x = L[aten.constant_pad_nd](x, pad, 0)
+
+    for dim, step in enumerate(stride, start=2):
+        if step != 1:
+            x = L[aten.slice](x, dim=dim, step=step)
 
     x = ir.ExternKernel.require_stride_order(x, channels_last_order(rank))
     x_permute = list(range(rank))
@@ -411,7 +546,19 @@ def convert_1x1_conv_to_mm(x, weight, bias):
     x = L[aten.permute](x, x_permute)
     *sizes, in_chan = x.get_size()
     x = L[aten.reshape](x, [sympy_product(sizes), in_chan])
-    if bias is None:
+    # Materialize the 2D view so backends that lower mm inputs as raw pointers
+    # do not reinterpret the original NCHW storage.
+    x = L[aten.clone](x)
+    x = ir.ExternKernel.require_contiguous(x)
+    if _uses_int8_conv_accum(x, weight):
+        result = L[aten._int_mm](x, weight)
+        if bias is not None:
+            result = L[aten.add](result, bias)
+    elif _is_integer_conv_dot_input(x) and _is_integer_conv_dot_input(weight):
+        result = L[aten.mm](x, weight)
+        if bias is not None:
+            result = L[aten.add](result, bias)
+    elif bias is None:
         result = L[aten.mm](x, weight)
     else:
         result = L[aten.addmm](bias, x, weight)
@@ -419,6 +566,102 @@ def convert_1x1_conv_to_mm(x, weight, bias):
     result_permute = list(range(rank))
     result_permute.insert(1, result_permute.pop(-1))
     return L[aten.permute](result, result_permute)
+
+
+
+def convert_conv2d_to_im2col_mm(
+    x: TensorBox,
+    weight: TensorBox,
+    bias: Optional[TensorBox],
+    *,
+    stride,
+    padding,
+    dilation,
+    groups: int,
+):
+    layout = conv_layout(
+        x,
+        weight,
+        None,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        transposed=False,
+        output_padding=(0, 0),
+        groups=groups,
+    )
+    batch, out_chan, out_h, out_w = layout.size
+    out_image_numel = sympy_product((out_h, out_w))
+
+    out_chan, group_in_chan, *kernel_shape = V.graph.sizevars.evaluate_static_shapes(
+        weight.get_size()
+    )
+    group_k = group_in_chan * sympy_product(kernel_shape)
+
+    kernel_h, kernel_w = kernel_shape
+    dilation_h, dilation_w = dilation
+    padding_h, padding_w = padding
+    stride_h, stride_w = stride
+
+    if padding_h or padding_w:
+        x = L[aten.constant_pad_nd](
+            x, [padding_w, padding_w, padding_h, padding_h], 0
+        )
+
+    eff_kernel_h = dilation_h * (kernel_h - 1) + 1
+    eff_kernel_w = dilation_w * (kernel_w - 1) + 1
+
+    cols = L[aten.unfold](x, 2, eff_kernel_h, stride_h)
+    if dilation_h != 1:
+        cols = L[aten.slice](cols, dim=4, step=dilation_h)
+
+    cols = L[aten.unfold](cols, 3, eff_kernel_w, stride_w)
+    if dilation_w != 1:
+        cols = L[aten.slice](cols, dim=5, step=dilation_w)
+
+    cols = L[aten.permute](cols, [0, 1, 4, 5, 2, 3])
+    cols = L[aten.reshape](cols, [batch, group_k * groups, out_image_numel])
+
+    if groups == 1:
+        cols = L[aten.permute](cols, [0, 2, 1])
+        cols = L[aten.reshape](cols, [batch * out_image_numel, group_k])
+        # Materialize the 2D view so GEMM backends read a dense matrix.
+        cols = L[aten.clone](cols)
+        cols = ir.ExternKernel.require_contiguous(cols)
+
+        weight = L[aten.reshape](weight, [out_chan, group_k])
+        weight = L[aten.permute](weight, [1, 0])
+        weight = ir.ExternKernel.require_contiguous(weight)
+
+        if bias is None:
+            result = L[aten.mm](cols, weight)
+        else:
+            result = L[aten.addmm](bias, cols, weight)
+        result = L[aten.reshape](result, [batch, out_h, out_w, out_chan])
+        return L[aten.permute](result, [0, 3, 1, 2])
+
+    out_chan_per_group = out_chan // groups
+
+    cols = L[aten.reshape](cols, [batch, groups, group_k, out_image_numel])
+    cols = L[aten.permute](cols, [1, 0, 3, 2])
+    cols = L[aten.reshape](cols, [groups, batch * out_image_numel, group_k])
+    # Materialize the batched GEMM input so grouped conv lowers cleanly to bmm.
+    cols = L[aten.clone](cols)
+    cols = ir.ExternKernel.require_contiguous(cols)
+
+    weight = L[aten.reshape](weight, [groups, out_chan_per_group, group_k])
+    weight = L[aten.permute](weight, [0, 2, 1])
+    weight = ir.ExternKernel.require_contiguous(weight)
+
+    result = L[aten.bmm](cols, weight)
+    result = L[aten.reshape](
+        result, [groups, batch, out_image_numel, out_chan_per_group]
+    )
+    result = L[aten.permute](result, [1, 0, 3, 2])
+    result = L[aten.reshape](result, [batch, out_chan, out_h, out_w])
+    if bias is not None:
+        result = L[aten.add](result, L[aten.view](bias, [1, out_chan, 1, 1]))
+    return result
 
 
 @register_lowering(aten.convolution)
@@ -498,34 +741,44 @@ def convolution(
     padding = pad_listlike(padding, ndim)
     dilation = pad_listlike(dilation, ndim)
     output_padding = pad_listlike(output_padding, ndim)
-
-    def channels_last_conv():
-        if V.graph.layout_opt and ndim == 2:
-            return True
-
-        layout = conv_layout(x, weight, None, **kwargs)
-        req_stride_order = ir.get_stride_order(
-            V.graph.sizevars.size_hints(layout.stride)
-        )
-        return req_stride_order == ir.NHWC_STRIDE_ORDER
-
-    autotuning_gemm = config.max_autotune or config.max_autotune_gemm
+    is_strict_depthwise = _is_strict_depthwise_conv2d(
+        x, out_chan=out_chan, in_chan=in_chan, ndim=ndim, groups=groups
+    )
 
     if (
-        (config.conv_1x1_as_mm or (autotuning_gemm and channels_last_conv()))
-        and is_ones(kernel_shape)
-        and is_ones(stride)
-        and is_zeros(padding)
-        and is_ones(dilation)
+        is_ones(kernel_shape)
         and not transposed
         and is_zeros(output_padding)
         and groups == 1
         and V.graph.sizevars.statically_known_gt(sympy_product(x.get_size()), 0)
     ):
-        return convert_1x1_conv_to_mm(x, weight, bias)
+        return convert_1x1_conv_to_mm(x, weight, bias, stride=stride, padding=padding)
 
-    if bias is not None and device_type != "cpu":
-        # peel off the bias, cudnn is slower with it
+    if (
+        ndim == 2
+        and not is_ones(kernel_shape)
+        and not transposed
+        and is_zeros(output_padding)
+        and not is_strict_depthwise
+    ):
+        # The im2col path lowers through mm/addmm/bmm, which already support
+        # integer dot inputs via the int32-accumulating GEMM templates.
+        return convert_conv2d_to_im2col_mm(
+            x,
+            weight,
+            bias,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+        )
+
+    if bias is not None and (
+        device_type != "cpu" or config.cpu_backend == "triton_chipyard"
+    ):
+        # Peel off the bias when the backend is faster or only correct without it.
+        # Triton chipyard conv templates only take X/W inputs, so bias must be
+        # applied as a separate pointwise add.
         result = convolution(x, weight, None, **kwargs)
         return L[aten.add](
             result, L[aten.view](bias, [result.get_size()[1]] + ndim * [1])
@@ -571,7 +824,13 @@ def convolution(
         V.graph.sizevars.evaluate_static_shapes(bias.get_size())
 
     choices = []
-    if torch._inductor.utils._use_conv_autotune_backend("ATEN"):
+    int8_accum_conv = _is_integer_conv_dot_input(x) and _is_integer_conv_dot_input(
+        weight
+    )
+    cast_x_to_int8 = _is_integer_conv_dot_input(x)
+    cast_w_to_int8 = _is_integer_conv_dot_input(weight)
+
+    if torch._inductor.utils._use_conv_autotune_backend("ATEN") and not int8_accum_conv:
         choices = [
             aten_convolution.bind(
                 args,
@@ -583,13 +842,17 @@ def convolution(
 
     if (
         torch._inductor.utils._use_conv_autotune_backend("TRITON")
-        and use_triton_template(layout)
+        and (
+            use_triton_template(layout, enable_int32=True)
+            if int8_accum_conv
+            else use_triton_template(layout, enable_int8=True)
+        )
         # templates only support these:
         and is_ones(dilation)
         and not transposed
         and is_zeros(output_padding)
         # there are some odd models where this check fails (e.g. shufflenet_v2_x1_0)
-        and V.graph.sizevars.statically_known_equals(in_chan, x.get_size()[1])  # type: ignore[arg-type]
+        and V.graph.sizevars.statically_known_equals(in_chan * groups, x.get_size()[1])  # type: ignore[arg-type]
     ):
         if (
             is_ones(kernel_shape)
@@ -608,25 +871,53 @@ def convolution(
             **mm_config_kwargs(device_type, _is_large_block_for_cpu),
         ):
             if ndim == 2:
-                conv2d_template.maybe_append_choice(
-                    choices,
-                    input_nodes=(x, weight),
-                    layout=layout,
-                    KERNEL_H=kernel_shape[0],
-                    KERNEL_W=kernel_shape[1],
-                    STRIDE_H=stride[0],
-                    STRIDE_W=stride[1],
-                    PADDING_H=padding[0],
-                    PADDING_W=padding[1],
-                    GROUPS=groups,
-                    # TODO(jansel): try unroll for bigger kernels once fixed:
-                    #               https://github.com/triton-lang/triton/issues/1254
-                    UNROLL=is_ones(kernel_shape),
-                    ALLOW_TF32=torch.backends.cudnn.allow_tf32,
-                    num_stages=cfg.num_stages,
-                    num_warps=cfg.num_warps,
-                    **cfg.kwargs,
-                )
+                if is_strict_depthwise:
+                    depthwise_conv2d_template.maybe_append_choice(
+                        choices,
+                        input_nodes=(x, weight),
+                        layout=layout,
+                        KERNEL_H=kernel_shape[0],
+                        KERNEL_W=kernel_shape[1],
+                        STRIDE_H=stride[0],
+                        STRIDE_W=stride[1],
+                        PADDING_H=padding[0],
+                        PADDING_W=padding[1],
+                        DILATION_H=dilation[0],
+                        DILATION_W=dilation[1],
+                        CAST_X_TO_INT8=cast_x_to_int8,
+                        CAST_W_TO_INT8=cast_w_to_int8,
+                        OTHER_X=_conv_masked_load_other_value(x),
+                        OTHER_W=_conv_masked_load_other_value(weight),
+                        ACC_TYPE=acc_type(layout.dtype),
+                        num_stages=cfg.num_stages,
+                        num_warps=cfg.num_warps,
+                        **cfg.kwargs,
+                    )
+                else:
+                    conv2d_template.maybe_append_choice(
+                        choices,
+                        input_nodes=(x, weight),
+                        layout=layout,
+                        KERNEL_H=kernel_shape[0],
+                        KERNEL_W=kernel_shape[1],
+                        STRIDE_H=stride[0],
+                        STRIDE_W=stride[1],
+                        PADDING_H=padding[0],
+                        PADDING_W=padding[1],
+                        GROUPS=groups,
+                        # TODO(jansel): try unroll for bigger kernels once fixed:
+                        #               https://github.com/triton-lang/triton/issues/1254
+                        UNROLL=is_ones(kernel_shape),
+                        ALLOW_TF32=torch.backends.cudnn.allow_tf32,
+                        CAST_X_TO_INT8=cast_x_to_int8,
+                        CAST_W_TO_INT8=cast_w_to_int8,
+                        OTHER_X=_conv_masked_load_other_value(x),
+                        OTHER_W=_conv_masked_load_other_value(weight),
+                        ACC_TYPE=acc_type(layout.dtype),
+                        num_stages=cfg.num_stages,
+                        num_warps=cfg.num_warps,
+                        **cfg.kwargs,
+                    )
             elif ndim == 3:
                 conv3d_template.maybe_append_choice(
                     choices,
@@ -646,6 +937,11 @@ def convolution(
                     #               https://github.com/triton-lang/triton/issues/1254
                     UNROLL=is_ones(kernel_shape),
                     ALLOW_TF32=torch.backends.cudnn.allow_tf32,
+                    CAST_X_TO_INT8=cast_x_to_int8,
+                    CAST_W_TO_INT8=cast_w_to_int8,
+                    OTHER_X=_conv_masked_load_other_value(x),
+                    OTHER_W=_conv_masked_load_other_value(weight),
+                    ACC_TYPE=acc_type(layout.dtype),
                     num_stages=cfg.num_stages,
                     num_warps=cfg.num_warps,
                     **cfg.kwargs,
@@ -660,6 +956,23 @@ def convolution(
             dilation=dilation,
             groups=groups,
             n_spatial_dimensions=ndim,
+        )
+    if (
+        len(choices) == 0
+        and is_strict_depthwise
+        and ndim == 2
+        and not is_ones(kernel_shape)
+        and not transposed
+        and is_zeros(output_padding)
+    ):
+        return convert_conv2d_to_im2col_mm(
+            x,
+            weight,
+            bias,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
         )
     return autotune_select_algorithm("convolution", choices, args, layout)
 

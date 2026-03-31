@@ -4,7 +4,7 @@
 import torch
 from enum import Enum
 from torch._C import _MobileOptimizerType as MobileOptimizerType
-from typing import Optional, AnyStr
+from typing import Optional, AnyStr, Union
 
 class LintCode(Enum):
     BUNDLED_INPUT = 1
@@ -12,8 +12,22 @@ class LintCode(Enum):
     DROPOUT = 3
     BATCHNORM = 4
 
+
+def _ensure_script_module(
+        script_module: Union[torch.jit.ScriptModule, torch.nn.Module]) -> torch.jit.ScriptModule:
+    if isinstance(script_module, torch.jit.ScriptModule):
+        return script_module
+    if isinstance(script_module, torch.nn.Module):
+        scripted_module = torch.jit.script(script_module)
+        if isinstance(scripted_module, torch.jit.ScriptModule):
+            return scripted_module
+        raise TypeError(
+            f'Failed to convert {type(script_module)} into ScriptModule, got {type(scripted_module)}.')
+    raise TypeError(
+        f'Got {type(script_module)}, but ScriptModule or nn.Module is expected.')
+
 def optimize_for_mobile(
-        script_module: torch.jit.ScriptModule,
+        script_module: Union[torch.jit.ScriptModule, torch.nn.Module],
         optimization_blocklist: Optional[set[MobileOptimizerType]] = None,
         preserved_methods: Optional[list[AnyStr]] = None,
         backend: str = 'CPU') -> torch.jit.RecursiveScriptModule:
@@ -21,7 +35,8 @@ def optimize_for_mobile(
     Optimize a torch script module for mobile deployment.
 
     Args:
-        script_module: An instance of torch script module with type of ScriptModule.
+        script_module: An instance of ScriptModule or nn.Module. nn.Module inputs
+            are scripted internally before optimization.
         optimization_blocklist: A set with type of MobileOptimizerType. When set is not passed,
             optimization method will run all the optimizer pass; otherwise, optimizer
             method will run the optimization pass that is not included inside optimization_blocklist.
@@ -30,9 +45,7 @@ def optimize_for_mobile(
     Returns:
         A new optimized torch script module
     """
-    if not isinstance(script_module, torch.jit.ScriptModule):
-        raise TypeError(
-            f'Got {type(script_module)}, but ScriptModule is expected.')
+    script_module = _ensure_script_module(script_module)
 
     if optimization_blocklist is None:
         optimization_blocklist = set()
@@ -73,19 +86,19 @@ def optimize_for_mobile(
     return torch.jit._recursive.wrap_cpp_module(optimized_cpp_module)
 
 
-def generate_mobile_module_lints(script_module: torch.jit.ScriptModule):
+def generate_mobile_module_lints(
+        script_module: Union[torch.jit.ScriptModule, torch.nn.Module]):
     """
     Generate a list of lints for a given torch script module.
 
     Args:
-        script_module: An instance of torch script module with type of ScriptModule.
+        script_module: An instance of ScriptModule or nn.Module. nn.Module inputs
+            are scripted internally before lint generation.
 
     Returns:
         lint_map: A list of dictionary that contains modules lints
     """
-    if not isinstance(script_module, torch.jit.ScriptModule):
-        raise TypeError(
-            f'Got {type(script_module)}, but ScriptModule is expected.')
+    script_module = _ensure_script_module(script_module)
 
     lint_list = []
 

@@ -2780,6 +2780,8 @@ class PythonWrapperCodegen(CodeGen):
         if codegen_shape_tuple != codegen_allocation_shape_tuple:
             # need an extra as_strided call
             out = out + f".as_strided({codegen_shape_tuple}, {codegen_stride_tuple})"
+        if device.type == "cpu" and config.cpu_backend == "triton_chipyard":
+            out = out + ".contiguous()"
         return out
 
     def make_comment(self, line):

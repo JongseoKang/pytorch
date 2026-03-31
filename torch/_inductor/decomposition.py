@@ -116,7 +116,6 @@ decomps_to_exclude: list[Union[torch._ops.OpOverload, torch._ops.OpOverloadPacke
     aten._unsafe_index,
     aten._unsafe_masked_index,
     aten._unsafe_masked_index_put_accumulate,
-    aten._scaled_dot_product_flash_attention_for_cpu.default,  # See comments in torch/_decomp/decompositions.py
     aten._softmax_backward_data,
     aten.clamp_max,
     aten.clamp_min,
@@ -131,6 +130,11 @@ decomps_to_exclude: list[Union[torch._ops.OpOverload, torch._ops.OpOverloadPacke
     aten.unbind,  # inductor lowers this directly
     aten.baddbmm,  # upcasts to fp32, perf issue
 ]
+
+if config.cpu_backend != "triton_chipyard":
+    decomps_to_exclude.append(
+        aten._scaled_dot_product_flash_attention_for_cpu.default
+    )  # See comments in torch/_decomp/decompositions.py
 
 remove_decompositions(decompositions, decomps_to_exclude)
 

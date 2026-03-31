@@ -1502,13 +1502,19 @@ def _use_conv_autotune_backend(backend: str) -> bool:
 
 
 def use_triton_template(
-    layout: Layout, *, enable_int32: bool = False, enable_float8: bool = False
+    layout: Layout,
+    *,
+    enable_int32: bool = False,
+    enable_float8: bool = False,
+    enable_int8: bool = False,
 ) -> bool:
     from .codegen.common import BackendFeature, has_backend_feature
 
     layout_dtypes = [torch.float16, torch.bfloat16, torch.float32]
     if enable_int32:
-        layout_dtypes = [torch.float16, torch.bfloat16, torch.float32, torch.int32]
+        layout_dtypes.append(torch.int32)
+    if enable_int8:
+        layout_dtypes.extend([torch.int8, torch.uint8])
     if enable_float8:
         layout_dtypes.extend([torch.float8_e4m3fn, torch.float8_e5m2])
     return (
@@ -2957,7 +2963,7 @@ def get_current_backend() -> str:
 
     device_str = V.graph.get_current_device_or_throw().type
     if device_str == "cpu":
-        if config.cpu_backend == "triton_shared":
+        if config.cpu_backend in ("triton_shared", "triton_chipyard"):
             return "triton"
         return config.cpu_backend
     elif device_str == "mps":

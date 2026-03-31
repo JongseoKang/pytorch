@@ -2,6 +2,7 @@
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import inspect
 import itertools
 import json
@@ -16,6 +17,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import as_completed, ThreadPoolExecutor
 from io import StringIO
+from statistics import median
 from types import ModuleType
 from typing import Any, Callable, NamedTuple, Optional, TYPE_CHECKING, Union
 from typing_extensions import Self
@@ -35,6 +37,7 @@ from torch.utils._ordered_set import OrderedSet
 from ..utils._sympy.functions import CeilDiv
 from . import config, ir
 from .autotune_process import (
+    NonzeroWorkspaceNotSupportedError,
     TensorMeta,
     TritonBenchmarkRequest,
     TritonCPUBenchmarkRequest,
@@ -86,10 +89,119 @@ from .virtualized import V
 
 log = logging.getLogger(__name__)
 
+
+def _masked_load_other_value(dtype: torch.dtype) -> Union[int, float]:
+    return 0 if dtype in (torch.int8, torch.uint8, torch.int16, torch.uint16, torch.int32, torch.int64, torch.bool) else 0.0
+
 # correctness checks struggle with fp16/tf32
 VERIFY: dict[str, Any] = {}
 PRINT_AUTOTUNE = True
 DEBUG = False
+
+
+def _is_triton_chipyard_cpu_backend(device: Optional[torch.device] = None) -> bool:
+    if config.cpu_backend != "triton_chipyard":
+        return False
+    if device is None:
+        return True
+    return device.type == "cpu"
+
+
+def _get_chipyard_last_kernel_cycles() -> Optional[int]:
+    try:
+        import triton
+    except ImportError:
+        return None
+
+    try:
+        getter = getattr(triton.runtime.driver.active.utils, "get_last_kernel_cycles", None)
+    except Exception:
+        return None
+
+    if not callable(getter):
+        return None
+
+    cycles = getter()
+    if cycles is None:
+        return None
+    return int(cycles)
+
+
+def _benchmark_chipyard_cycles(
+    fn: Callable[[], None],
+    warmup_iters: int = 1,
+    benchmark_iters: int = 1,
+) -> float:
+    for _ in range(warmup_iters):
+        fn()
+
+    timings: list[float] = []
+    for _ in range(benchmark_iters):
+        fn()
+        cycles = _get_chipyard_last_kernel_cycles()
+        if cycles is None:
+            return benchmarker.benchmark_cpu(fn)
+        timings.append(float(cycles))
+
+    return median(timings)
+
+
+def _chipyard_tile_priority(block_m: int, block_k: int, block_n: int) -> int:
+    if min(block_m, block_k, block_n) <= 0:
+        return 0
+    gemmini_tile = 16
+    aligned_dims = sum(
+        int(dim % gemmini_tile == 0) for dim in (block_m, block_k, block_n)
+    )
+    return aligned_dims * 1_000_000_000 + (block_m * block_k * block_n)
+
+
+def _choice_timing_key(choice, timings) -> tuple[Any, ...]:
+    timing = timings[choice]
+    tile_priority = 0
+    if isinstance(choice, TritonTemplateCaller):
+        info = choice.info_dict()
+        if info.get("uses_tl_dot"):
+            tile_priority = int(info.get("tile_priority", 0))
+    return (timing, -tile_priority, choice.hash_key())
+
+
+def _timing_unit(choices: Sequence[Any]) -> str:
+    if choices and all(
+        isinstance(choice, TritonTemplateCaller)
+        and _is_triton_chipyard_cpu_backend(choice.layout.device)
+        for choice in choices
+    ):
+        return "cycles"
+    return "ms"
+
+
+def _chipyard_sympy_seq(values: Sequence[Any]) -> list[str]:
+    return [sympy.sstr(value) for value in values]
+
+
+def _chipyard_stable_kernel_name(prefix: str, signature_parts: Sequence[Any]) -> str:
+    stable_hash = hashlib.sha256(
+        repr(tuple(signature_parts)).encode("utf-8")
+    ).hexdigest()[:12]
+    return f"{prefix}_{stable_hash}"
+
+
+def _chipyard_irnode_summary(node: Any) -> dict[str, Any]:
+    summary: dict[str, Any] = {"type": type(node).__name__}
+    if hasattr(node, "get_name"):
+        summary["name"] = str(node.get_name())
+    if hasattr(node, "get_dtype"):
+        summary["dtype"] = str(node.get_dtype())
+    if hasattr(node, "get_size"):
+        summary["size"] = _chipyard_sympy_seq(node.get_size())
+    if hasattr(node, "get_stride"):
+        summary["stride"] = _chipyard_sympy_seq(node.get_stride())
+    layout = getattr(node, "layout", None)
+    offset = getattr(layout, "offset", None)
+    if offset is not None:
+        summary["offset"] = sympy.sstr(offset)
+    return summary
 
 
 if TYPE_CHECKING:
@@ -514,6 +626,25 @@ class TritonTemplateKernel(TritonKernel):
             triton_meta["waves_per_eu"] = waves_per_eu
         if kpack:
             triton_meta["kpack"] = kpack
+        chipyard_autotune_site_id = getattr(
+            self.output_node, "chipyard_autotune_site_id", None
+        )
+        if chipyard_autotune_site_id is not None:
+            triton_meta["chipyard_autotune_site_id"] = str(chipyard_autotune_site_id)
+        chipyard_default_choice_name = getattr(
+            self.output_node, "chipyard_default_choice_name", None
+        )
+        if chipyard_default_choice_name is not None:
+            triton_meta["chipyard_default_choice_name"] = str(
+                chipyard_default_choice_name
+            )
+        chipyard_default_kernel_name = getattr(
+            self.output_node, "chipyard_default_kernel_name", None
+        )
+        if chipyard_default_kernel_name is not None:
+            triton_meta["chipyard_default_kernel_name"] = str(
+                chipyard_default_kernel_name
+            )
 
         self.triton_meta = triton_meta
 
@@ -753,7 +884,7 @@ class TritonTemplateKernel(TritonKernel):
         output_name: str,
         indices: Union[list[Any], tuple[Any]],
         mask: Optional[str] = None,
-        other: Optional[Union[float, int]] = 0.0,
+        other: Optional[Union[float, int]] = None,
         indent_width: int = 4,
     ):
         """Loads an input and applies any necessary preprocessing or masking.
@@ -763,7 +894,7 @@ class TritonTemplateKernel(TritonKernel):
             indices (Union[List, Tuple]): The index for each dimension of the input.
             val (str): The name of the variable to store the loaded value.
             mask (Optional[str]): An optional mask to use for the load operation.
-            other (Optional[Union[float, int]]): The value to use for masked elements. Default is 0.0.
+            other (Optional[Union[float, int]]): The value to use for masked elements. Default is dtype-aware zero.
             indent_width (int): The number of spaces to use for indentation.
         """
 
@@ -859,10 +990,10 @@ class TritonTemplateKernel(TritonKernel):
                         value_str = str(value)
                         if template_mask != "None" and (
                             name not in V.kernel.prologue_fused_inputs_preserve_zero
-                            or other != 0
+                            or masked_other != 0
                         ):
                             value_str = (
-                                f"tl.where({template_mask}, {value_str}, {other})"
+                                f"tl.where({template_mask}, {value_str}, {masked_other})"
                             )
 
                         if value_dtype != V.graph.get_buffer(name).dtype:
@@ -906,10 +1037,11 @@ class TritonTemplateKernel(TritonKernel):
                 )
 
             # Generate load code
+            masked_other = _masked_load_other_value(input_node.get_dtype()) if other is None else other
             load_code = f"{output_name} = tl.load({input_name} + ({output_index_str})"
 
             if mask:
-                load_code += f", mask={mask}, other={other})"
+                load_code += f", mask={mask}, other={masked_other})"
             else:
                 load_code += ")"
 
@@ -1053,7 +1185,8 @@ class TritonTemplateKernel(TritonKernel):
         index = " + ".join(
             f"{texpr(self.rename_indexing(s))} * {i}" for s, i in zip(stride, indices)
         )
-        return f"tl.load({name} + ({index}), {mask}, other=0.0)"
+        other = _masked_load_other_value(self.named_input_nodes[name].get_dtype())
+        return f"tl.load({name} + ({index}), {mask}, other={other})"
 
     def indexing(
         self,
@@ -1142,11 +1275,13 @@ class GenerateAndLoadResult(NamedTuple):
     """
 
     mod: ModuleType
+    kernel_name: str
     extra: str
     input_call_args: tuple[str, ...]
     prologue_supported_inputs: OrderedSet[str]
     kernel_args_sizevars_keys: tuple[sympy.Expr]
     kernel_options: dict[str, Any]
+    uses_tl_dot: bool
 
 
 class GeneratedCodeCacheEntry(NamedTuple):
@@ -1375,7 +1510,30 @@ class TritonTemplate(KernelTemplate):
         defines = defines.getvalue()
 
         fake_out = ir.Buffer(name="buf_out", layout=layout)
-        kernel_name = f"triton_{self.name}"
+        kernel_prefix = f"triton_{self.name}"
+        kernel_name = kernel_prefix
+        if _is_triton_chipyard_cpu_backend(layout.device):
+            kernel_name = _chipyard_stable_kernel_name(
+                kernel_prefix,
+                (
+                    tuple(
+                        (str(key), repr(value))
+                        for key, value in sorted(kwargs.items(), key=lambda item: item[0])
+                    ),
+                    num_stages,
+                    num_warps,
+                    num_consumer_groups,
+                    num_buffers_warp_spec,
+                    prefix_args,
+                    suffix_args,
+                    epilogue_fn_hash,
+                    workspace_arg.count if workspace_arg is not None else None,
+                    workspace_arg.zero_mode.name if workspace_arg is not None else None,
+                    _chipyard_irnode_summary(fake_out),
+                    tuple(_chipyard_irnode_summary(node) for node in input_nodes),
+                    tuple(_chipyard_sympy_seq(call_sizes)),
+                ),
+            )
 
         numel = sympy_product(layout.size)
         buffers = itertools.chain(input_nodes, (fake_out,))
@@ -1422,12 +1580,13 @@ class TritonTemplate(KernelTemplate):
                     f"{kwarg}={repr(kwargs[kwarg])}" for kwarg in sorted(kwargs.keys())
                 ]
 
-                extra_parts.extend(
-                    [
-                        f"num_stages={num_stages}",
-                        f"num_warps={num_warps}",
-                    ]
-                )
+                if not _is_triton_chipyard_cpu_backend(layout.device):
+                    extra_parts.extend(
+                        [
+                            f"num_stages={num_stages}",
+                            f"num_warps={num_warps}",
+                        ]
+                    )
                 if HAS_WARP_SPEC:
                     extra_parts.extend(
                         [
@@ -1496,6 +1655,7 @@ class TritonTemplate(KernelTemplate):
                 )
 
         assert code is not None and extra is not None
+        uses_tl_dot = "tl.dot(" in code
 
         mod = PyCodeCache.load(code, extra)
 
@@ -1508,11 +1668,13 @@ class TritonTemplate(KernelTemplate):
 
         return GenerateAndLoadResult(
             mod,
+            kernel_name,
             extra,
             input_call_args,
             prologue_supported_inputs,
             kernel_args_sizevars_keys,
             kernel_options,
+            uses_tl_dot,
         )
 
     def generate(  # type: ignore[override]
@@ -1550,15 +1712,15 @@ class TritonTemplate(KernelTemplate):
                 if you need to return multiple outputs. You can pass them as inputs and mark them as
                 being mutated by the kernel.
         """
-        # HACK: Triton currently breaks if TF32 floats are requested, but the CUDA
-        # capability doesn't support them.  This is a bug in Triton, but for now we'll
-        # patch around it here.  See https://github.com/triton-lang/triton/issues/3011
-        # for one example issue with this problem.
-        if torch.cuda.is_available() and not torch.cuda.is_tf32_supported():
-            kwargs["ALLOW_TF32"] = "False"
+        kwargs["USE_FAST_ACCUM"] = "True"
+        kwargs["ALLOW_TF32"] = "False"
 
         if call_sizes is None:
             call_sizes = layout.size
+
+        if _is_triton_chipyard_cpu_backend(layout.device):
+            num_stages = 1
+            num_warps = 1
 
         result = self.generate_and_load(
             input_nodes,
@@ -1599,7 +1761,7 @@ class TritonTemplate(KernelTemplate):
             fallback=config.unbacked_symint_fallback,
         )
 
-        kernel_hash_name = f"triton_{self.name}_{next(self.index_counter)}"
+        kernel_hash_name = result.kernel_name
 
         workspace_args = []
         if workspace_arg is not None:
@@ -1653,7 +1815,7 @@ class TritonTemplate(KernelTemplate):
         bmreq = bmreq_cls(
             module_path=result.mod.__file__,
             module_cache_key=result.mod.key,
-            kernel_name=f"triton_{self.name}",
+            kernel_name=result.kernel_name,
             extra_args=[*extra_args, *workspace_args, *grid],
             num_stages=num_stages,
             num_warps=num_warps,
@@ -1666,6 +1828,28 @@ class TritonTemplate(KernelTemplate):
             output_tensor_meta=TensorMeta.from_irnodes(layout),
         )
 
+        block_m = kwargs.get("BLOCK_M", -1)
+        block_k = kwargs.get("BLOCK_K", -1)
+        block_n = kwargs.get("BLOCK_N", -1)
+        log_info: dict[str, Union[PrimitiveInfoType, list[PrimitiveInfoType]]] = {
+            "tile_shape": str((block_m, block_k, block_n)),
+            "GROUP_M": kwargs.get("GROUP_M", -1),
+            "allow_tf32": str(kwargs.get("ALLOW_TF32", None)),
+            "acc_type": str(kwargs.get("ACC_TYPE", None)),
+            "matrix_instr_nonkdim": kwargs.get("matrix_instr_nonkdim", 0),
+            "waves_per_eu": kwargs.get("waves_per_eu", 0),
+            "kpack": kwargs.get("kpack", 2),
+        }
+        if not _is_triton_chipyard_cpu_backend(layout.device):
+            log_info["num_stages"] = num_stages
+            log_info["num_warps"] = num_warps
+        if result.uses_tl_dot:
+            log_info["uses_tl_dot"] = True
+            log_info["tile_priority"] = _chipyard_tile_priority(block_m, block_k, block_n)
+            log_info["dot_operand_dtypes"] = [
+                str(node.get_dtype()) for node in full_input_nodes[:2]
+            ]
+
         return TritonTemplateCaller(
             kernel_hash_name,
             full_input_nodes,
@@ -1673,23 +1857,7 @@ class TritonTemplate(KernelTemplate):
             make_kernel_render,
             result.extra.strip("-").replace("-", ", "),
             bmreq,
-            log_info={
-                "tile_shape": str(
-                    (
-                        kwargs.get("BLOCK_M", -1),
-                        kwargs.get("BLOCK_K", -1),
-                        kwargs.get("BLOCK_N", -1),
-                    )
-                ),
-                "num_stages": num_stages,
-                "num_warps": num_warps,
-                "GROUP_M": kwargs.get("GROUP_M", -1),
-                "allow_tf32": str(kwargs.get("ALLOW_TF32", None)),
-                "acc_type": str(kwargs.get("ACC_TYPE", None)),
-                "matrix_instr_nonkdim": kwargs.get("matrix_instr_nonkdim", 0),
-                "waves_per_eu": kwargs.get("waves_per_eu", 0),
-                "kpack": kwargs.get("kpack", 2),
-            },
+            log_info=log_info,
             mutated_inputs=mutated_inputs,
             workspace_arg=workspace_arg,
             allowed_prologue_inps=result.prologue_supported_inputs,
@@ -1775,24 +1943,31 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         if log_info is None:
             log_info = {}
         self.log_info: dict[str, Any] = log_info
-        self.log_info.update(
-            {
-                "backend": "Triton",
-                "num_stages": self.bmreq.num_stages,
-                "num_warps": self.bmreq.num_warps,
-            }
-        )
+        self.log_info["backend"] = "Triton"
+        if not _is_triton_chipyard_cpu_backend(self.layout.device):
+            self.log_info.setdefault("num_stages", self.bmreq.num_stages)
+            self.log_info.setdefault("num_warps", self.bmreq.num_warps)
         self.mutated_inputs = mutated_inputs
         self.workspace_arg = workspace_arg
         self.allowed_prologue_inps = (
             allowed_prologue_inps if allowed_prologue_inps is not None else OrderedSet()
         )
+        self.chipyard_autotune_site_id: Optional[str] = None
 
     def benchmark(self, *args, out):
         assert self.bmreq is not None
         if config.profile_bandwidth_with_do_bench_using_profiling:
             algo = self.bmreq.make_run_fn(*args, out=out)
             return do_bench_using_profiling(algo)
+        if _is_triton_chipyard_cpu_backend(self.layout.device):
+            try:
+                algo = self.bmreq.make_run_fn(*args, out=out)
+            except NonzeroWorkspaceNotSupportedError:
+                return float("inf")
+            try:
+                return _benchmark_chipyard_cycles(algo)
+            finally:
+                self.bmreq.cleanup_run_fn()
         return self.bmreq.benchmark(*args, out=out)
 
     def precompile(self):
@@ -1814,15 +1989,18 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         )
 
     def output_node(self):
-        return ir.TensorBox.create(
-            ir.TritonTemplateBuffer(
-                layout=self.layout,
-                inputs=self.input_nodes,
-                make_kernel_render=self.make_kernel_render,
-                mutated_inputs=self.mutated_inputs,
-                allowed_prologue_inps=self.allowed_prologue_inps,
-            )
+        template_buffer = ir.TritonTemplateBuffer(
+            layout=self.layout,
+            inputs=self.input_nodes,
+            make_kernel_render=self.make_kernel_render,
+            mutated_inputs=self.mutated_inputs,
+            allowed_prologue_inps=self.allowed_prologue_inps,
         )
+        if self.chipyard_autotune_site_id is not None:
+            template_buffer.chipyard_autotune_site_id = self.chipyard_autotune_site_id
+            template_buffer.chipyard_default_choice_name = self.name
+            template_buffer.chipyard_default_kernel_name = self.bmreq.kernel_name
+        return ir.TensorBox.create(template_buffer)
 
     def info_dict(self) -> dict[str, Union[PrimitiveInfoType, list[PrimitiveInfoType]]]:
         """Information returned here is logged to the autotune log file when that is enabled."""
@@ -1840,9 +2018,17 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         BLOCK_M = tile_vals[0]
         BLOCK_K = tile_vals[1]
         BLOCK_N = tile_vals[2]
-        num_stages = info["num_stages"]
-        num_warps = info["num_warps"]
-        return f"type={type_name}_BLOCK-M={BLOCK_M}_BLOCK-K={BLOCK_K}_BLOCK-N={BLOCK_N}_numstages={num_stages}_numwarps={num_warps}"
+        suffix = ""
+        if "num_stages" in info and "num_warps" in info:
+            num_stages = info["num_stages"]
+            num_warps = info["num_warps"]
+            suffix += f"_numstages={num_stages}_numwarps={num_warps}"
+        if info.get("uses_tl_dot"):
+            suffix += f"_tilepriority={info.get('tile_priority', 0)}"
+        return (
+            f"type={type_name}_BLOCK-M={BLOCK_M}_BLOCK-K={BLOCK_K}_BLOCK-N={BLOCK_N}"
+            f"{suffix}"
+        )
 
 
 class ExternKernelCaller(ChoiceCaller):
@@ -2140,6 +2326,111 @@ class AlgorithmSelectorCache(PersistentCache):
         self.precompile_cache.clear()
         self.prescreening_cache.clear()
 
+    @staticmethod
+    def _prepare_chipyard_choices(choices: list[ChoiceCaller]) -> list[ChoiceCaller]:
+        if not any(
+            isinstance(choice, TritonTemplateCaller)
+            and _is_triton_chipyard_cpu_backend(choice.layout.device)
+            for choice in choices
+        ):
+            return choices
+
+        triton_choices = [
+            choice for choice in choices if isinstance(choice, TritonTemplateCaller)
+        ]
+        if triton_choices:
+            choices = triton_choices
+
+        deduped_choices: list[ChoiceCaller] = []
+        seen_hashes: OrderedSet[str] = OrderedSet()
+        for choice in choices:
+            choice_hash = choice.hash_key()
+            if choice_hash in seen_hashes:
+                continue
+            seen_hashes.add(choice_hash)
+            deduped_choices.append(choice)
+
+        return deduped_choices
+
+    @staticmethod
+    def _record_chipyard_deferred_autotune_site(
+        name: str,
+        choices: list[ChoiceCaller],
+        input_nodes,
+        layout,
+        default_choice: ChoiceCaller,
+    ) -> Optional[str]:
+        if not hasattr(V.graph, "chipyard_deferred_autotune_sites"):
+            return None
+        site_index = int(
+            getattr(V.graph, "chipyard_deferred_autotune_site_counter", 0)
+        )
+        site_id = f"{name}_{site_index}"
+        V.graph.chipyard_deferred_autotune_site_counter = site_index + 1
+        default_choice_index = next(
+            (
+                choice_index
+                for choice_index, choice in enumerate(choices)
+                if choice is default_choice
+            ),
+            0,
+        )
+
+        candidate_entries: list[dict[str, Any]] = []
+        for choice in choices:
+            candidate_entry: dict[str, Any] = {
+                "choice_name": str(choice.name),
+                "description": str(choice.description),
+                "hash_key": str(choice.hash_key()),
+                "kernel_hash_key": str(choice.kernel_hash_key()),
+                "type": type(choice).__name__,
+            }
+            if isinstance(choice, TritonTemplateCaller):
+                candidate_entry["kernel_name"] = str(choice.bmreq.kernel_name)
+                candidate_entry["module_path"] = str(choice.bmreq.module_path)
+                candidate_entry["module_cache_key"] = str(choice.bmreq.module_cache_key)
+                candidate_entry["num_stages"] = int(choice.bmreq.num_stages)
+                candidate_entry["num_warps"] = int(choice.bmreq.num_warps)
+                candidate_entry["extra_args"] = [
+                    sympy.sstr(arg) if isinstance(arg, sympy.Basic) else repr(arg)
+                    for arg in choice.bmreq.extra_args
+                ]
+                candidate_entry["log_info"] = {
+                    str(key): value
+                    for key, value in choice.info_dict().items()
+                }
+            candidate_entries.append(candidate_entry)
+
+        layout_summary = _chipyard_irnode_summary(layout)
+        layout_summary["device"] = str(layout.device)
+        site_entry = {
+            "site_id": site_id,
+            "name": str(name),
+            "device": str(layout.device),
+            "layout": layout_summary,
+            "inputs": [_chipyard_irnode_summary(node) for node in input_nodes],
+            "default_choice_index": default_choice_index,
+            "default_choice_name": str(default_choice.name),
+            "default_kernel_name": str(
+                default_choice.bmreq.kernel_name
+                if isinstance(default_choice, TritonTemplateCaller)
+                else default_choice.name
+            ),
+            "choices": candidate_entries,
+        }
+        V.graph.chipyard_deferred_autotune_sites.append(site_entry)
+        site_entries_by_id = getattr(
+            V.graph, "chipyard_deferred_autotune_sites_by_id", None
+        )
+        if isinstance(site_entries_by_id, dict):
+            site_entries_by_id[site_id] = site_entry
+        choice_callers_by_site = getattr(
+            V.graph, "chipyard_deferred_autotune_choice_callers", None
+        )
+        if isinstance(choice_callers_by_site, dict):
+            choice_callers_by_site[site_id] = list(choices)
+        return site_id
+
     def __call__(
         self,
         name,
@@ -2184,6 +2475,9 @@ class AlgorithmSelectorCache(PersistentCache):
                 )
             ]
 
+        if _is_triton_chipyard_cpu_backend(layout.device):
+            choices = self._prepare_chipyard_choices(choices)
+
         if mm_file_name := get_mm_log_filename():
             M, K = input_nodes[-2].get_size()[:2]
             N = input_nodes[-1].get_size()[-1]
@@ -2200,6 +2494,28 @@ class AlgorithmSelectorCache(PersistentCache):
                 "config (defined in torch/_inductor/config.py) to allow at least one choice. "
             )
         log.debug("Max autotune selects from %s choices.", str(len(choices)))
+
+        if _is_triton_chipyard_cpu_backend(layout.device) and len(choices) > 1:
+            default_choice = choices[0]
+            site_id = self._record_chipyard_deferred_autotune_site(
+                name,
+                choices,
+                input_nodes,
+                layout,
+                default_choice,
+            )
+            if (
+                site_id is not None
+                and isinstance(default_choice, TritonTemplateCaller)
+            ):
+                default_choice.chipyard_autotune_site_id = site_id
+            node = default_choice.output_node()
+            log.debug(
+                "Chipyard deferred autotune selected default choice: %s (site_id=%s)",
+                node,
+                site_id,
+            )
+            return node
 
         if len(choices) == 1:
             if not isinstance(choices[0], CUDATemplateCaller):
@@ -2236,7 +2552,9 @@ class AlgorithmSelectorCache(PersistentCache):
             ):
                 return make_benchmark_fn()(choices)
 
-        if config.autotune_in_subproc:
+        if config.autotune_in_subproc and not _is_triton_chipyard_cpu_backend(
+            layout.device
+        ):
             # Initialize the suprocess pool so it will warmup early.
             torch._inductor.autotune_process.get_tuning_process_pool()
 
@@ -2397,7 +2715,7 @@ class AlgorithmSelectorCache(PersistentCache):
             return node
 
         # if we got any timings at all, pick the best of those
-        choice = min(timings, key=timings.__getitem__)
+        choice = min(timings, key=lambda candidate: _choice_timing_key(candidate, timings))
         node = choice.output_node()
         log.debug("Autotuning selected choice: %s", node)
         return node
@@ -2756,7 +3074,9 @@ class AlgorithmSelectorCache(PersistentCache):
         if DEBUG:
             print(f"{len(choices)} tuning requests:")
 
-        if config.autotune_in_subproc:
+        if config.autotune_in_subproc and not _is_triton_chipyard_cpu_backend(
+            layout.device
+        ):
             return functools.partial(
                 cls.benchmark_in_sub_process,
                 input_nodes=input_nodes,
@@ -2954,7 +3274,7 @@ class AlgorithmSelectorCache(PersistentCache):
             return
         # when autotune_num_choices_displayed is None, [:None] means all
         n = config.autotune_num_choices_displayed
-        top_k = sorted(timings, key=timings.__getitem__)[:n]
+        top_k = sorted(timings, key=lambda choice: _choice_timing_key(choice, timings))[:n]
 
         best = top_k[0]
 
@@ -2980,8 +3300,10 @@ class AlgorithmSelectorCache(PersistentCache):
                 "BLOCK_M": BLOCK_M,
                 "BLOCK_K": BLOCK_K,
                 "BLOCK_N": BLOCK_N,
-                "num_stages": info["num_stages"],
-                "num_warps": info["num_warps"],
+                "num_stages": info.get("num_stages"),
+                "num_warps": info.get("num_warps"),
+                "tile_priority": info.get("tile_priority"),
+                "dot_operand_dtypes": info.get("dot_operand_dtypes", []),
             }
 
         mm_filename = get_mm_log_filename()
@@ -2996,6 +3318,7 @@ class AlgorithmSelectorCache(PersistentCache):
             append_to_log(mm_filename, out_dict)
 
         best_time = timings[best]
+        time_unit = _timing_unit(top_k)
         sys.stderr.write(f"AUTOTUNE {name}({sizes})\n")
         sys.stderr.write(f"strides: {strides}\n")
         sys.stderr.write(f"dtypes: {dtypes}\n")
@@ -3005,11 +3328,11 @@ class AlgorithmSelectorCache(PersistentCache):
             if result:
                 kernel_description = choice.description
                 sys.stderr.write(
-                    f"  {choice.name} {result:.4f} ms {best_time / result:.1%} {kernel_description}\n"
+                    f"  {choice.name} {result:.4f} {time_unit} {best_time / result:.1%} {kernel_description}\n"
                 )
             else:
                 sys.stderr.write(
-                    f"  {choice.name} {result:.4f} ms <DIVIDED BY ZERO ERROR>\n"
+                    f"  {choice.name} {result:.4f} {time_unit} <DIVIDED BY ZERO ERROR>\n"
                 )
 
         autotune_type_str = (

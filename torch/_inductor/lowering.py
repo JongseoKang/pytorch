@@ -2804,11 +2804,12 @@ make_fallback(
     sdpa_constraint,
     warn=False,
 )
-make_fallback(
-    aten._scaled_dot_product_flash_attention_for_cpu.default,
-    sdpa_constraint,
-    warn=False,
-)
+if config.cpu_backend != "triton_chipyard":
+    make_fallback(
+        aten._scaled_dot_product_flash_attention_for_cpu.default,
+        sdpa_constraint,
+        warn=False,
+    )
 make_fallback(
     aten._scaled_dot_product_flash_attention_for_cpu_backward.default,
     sdpa_constraint,
@@ -4359,6 +4360,10 @@ def pooling_size(x, i, kernel_size, stride, padding, ceil_mode, *, dilation=None
     return x_out, ceil_mode
 
 
+def _force_triton_chipyard_pool_path(x):
+    return x.get_device().type == "cpu" and config.cpu_backend == "triton_chipyard"
+
+
 def should_fallback_max_pool_with_indices(kernel_size, *, n_dim):
     kernel_size = pad_listlike(kernel_size, n_dim)
     window_size = functools.reduce(operator.mul, kernel_size)
@@ -4686,7 +4691,7 @@ def max_pool2d_with_indices_backward(
 
     window_size = h_window_size * w_window_size
 
-    if window_size > 25:
+    if window_size > 25 and not _force_triton_chipyard_pool_path(x):
         # Kernel size too big. Results in hard-to-optimize Triton code. Use fallback.
         return fallback_max_pool2d_with_indices_backward(
             grad_output, x, kernel_size, stride, padding, dilation, ceil_mode, indices
@@ -4936,7 +4941,7 @@ def _adaptive_avg_pool2d(x, output_size):
     dtype = x.get_dtype()
 
     window_size = h_kernel_max * w_kernel_max
-    if window_size > 25:
+    if window_size > 25 and not _force_triton_chipyard_pool_path(x):
         # Kernel size too big. Results in hard-to-optimize Triton code. Use fallback.
         return fallback_adaptive_avg_pool2d(x, output_size)
 
@@ -5010,7 +5015,7 @@ def adaptive_max_pool2d(x, output_size):
     dtype = x.get_dtype()
 
     window_size = h_kernel_max * w_kernel_max
-    if window_size > 25:
+    if window_size > 25 and not _force_triton_chipyard_pool_path(x):
         # Kernel size too big. Results in hard-to-optimize Triton code. Use fallback.
         return fallback_adaptive_max_pool2d(x, output_size)
 
@@ -5302,7 +5307,8 @@ def _avg_poolnd(
     dtype = x.get_dtype()
 
     window_size = functools.reduce(operator.mul, kernel_size)
-    if window_size > 25:
+    force_native_triton_path = _force_triton_chipyard_pool_path(x)
+    if window_size > 25 and not force_native_triton_path:
         # Kernel size too big. Results in hard-to-optimize Triton code. Use fallback.
         if dim == 2:
             fallback = fallback_avg_pool2d
@@ -5434,7 +5440,7 @@ def avg_pool2d_backward(
     )
 
     window_size = h_window_size * w_window_size
-    if window_size > 25:
+    if window_size > 25 and not _force_triton_chipyard_pool_path(x):
         # Kernel size too big. Results in hard-to-optimize Triton code. Use fallback.
         return fallback_avg_pool2d_backward(
             grad_output,
@@ -5608,7 +5614,7 @@ def avg_pool3d_backward(
     )
 
     window_size = d_window_size * h_window_size * w_window_size
-    if window_size > 125:
+    if window_size > 125 and not _force_triton_chipyard_pool_path(x):
         # Kernel size too big. Results in hard-to-optimize Triton code.
         return fallback_avg_pool3d_backward(
             grad_output,

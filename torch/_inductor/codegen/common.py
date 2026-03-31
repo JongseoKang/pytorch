@@ -466,6 +466,7 @@ def get_custom_backend_pass_for_device(device: str) -> Optional[CustomGraphModul
 @functools.cache
 def init_backend_registration() -> None:
     from .cpp import CppScheduling
+    from .chipyard.chipyard_wrapper import CpuWrapperCodegen
     from .cpp_wrapper_cpu import CppWrapperCpu
     from .cpp_wrapper_cpu_array_ref import CppWrapperCpuArrayRef
     from .cpp_wrapper_gpu import CppWrapperGpu
@@ -482,11 +483,12 @@ def init_backend_registration() -> None:
             "halide": HalideScheduling,
             "triton": TritonScheduling,
             "triton_shared": TritonScheduling,
+            "triton_chipyard": TritonScheduling,
         }
         register_backend_for_device(
             "cpu",
             lambda scheduling: cpu_backends[config.cpu_backend](scheduling),
-            PythonWrapperCodegen,
+            CpuWrapperCodegen,
             CppWrapperCpuArrayRef
             if config.aot_inductor.allow_stack_allocation
             else CppWrapperCpu,

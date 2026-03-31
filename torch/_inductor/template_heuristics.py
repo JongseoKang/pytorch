@@ -689,7 +689,70 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
 
 
 class CPUConfigHeuristic(BaseConfigHeuristic):
-    pass
+    @staticmethod
+    def _use_triton_chipyard_candidates() -> bool:
+        return config.cpu_backend == "triton_chipyard"
+
+    @staticmethod
+    def _chipyard_bump_block(block: int) -> int:
+        if block <= 16:
+            return 32
+        if block <= 32:
+            return 64
+        if block <= 64:
+            return 128
+        if block <= 128:
+            return 256
+        return block
+
+    def _chipyard_adjust_config(self, conf: BaseConfig) -> BaseConfig:
+        return dataclasses.replace(
+            conf,
+            block_m=self._chipyard_bump_block(conf.block_m),
+            block_n=self._chipyard_bump_block(conf.block_n),
+            block_k=self._chipyard_bump_block(conf.block_k),
+            num_stages=1,
+            num_warps=1,
+        )
+
+    def preprocess_mm_configs(
+        self,
+        m: int,
+        n: int,
+        k: int,
+        configs: list[BaseConfig],
+        has_int8_tensor: bool = False,
+        scale: int = 1,
+        exclude: Callable[[int, int, int], bool] = lambda m, n, k: False,
+        dtype_size: int = 0,
+    ) -> Generator[TritonConfig, None, None]:
+        if self._use_triton_chipyard_candidates():
+            adjusted_configs = [self._chipyard_adjust_config(conf) for conf in configs]
+            return super().preprocess_mm_configs(
+                m,
+                n,
+                k,
+                adjusted_configs,
+                has_int8_tensor=has_int8_tensor,
+                scale=1,
+                exclude=lambda m, n, k: False,
+                dtype_size=dtype_size,
+            )
+        return super().preprocess_mm_configs(
+            m,
+            n,
+            k,
+            configs,
+            has_int8_tensor=has_int8_tensor,
+            scale=scale,
+            exclude=exclude,
+            dtype_size=dtype_size,
+        )
+
+    def get_extra_mm_configs(self) -> partial[Generator[TritonConfig, None, None]]:
+        if self._use_triton_chipyard_candidates():
+            return partial(self._finalize_mm_configs, configs=[])
+        return super().get_extra_mm_configs()
 
 
 class CUDAConfigHeuristic(BaseConfigHeuristic):

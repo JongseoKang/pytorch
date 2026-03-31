@@ -309,6 +309,8 @@ class GraphLowering(torch.fx.Interpreter):
         const_module: Optional[GraphLowering] = None,
         name: Optional[str] = None,
         inputs_to_check: Optional[Sequence[int]] = None,
+        static_input_idxs: Optional[Sequence[int]] = None,
+        lifted_input_tensors: Optional[Sequence[torch.Tensor]] = None,
     ) -> None:
         super().__init__(gm)
         self.example_inputs = example_inputs
@@ -325,6 +327,8 @@ class GraphLowering(torch.fx.Interpreter):
         self.const_kernel_code = const_kernel_code
         self.const_module = const_module
         self.inputs_to_check = inputs_to_check
+        self.static_input_idxs = tuple(static_input_idxs or ())
+        self.lifted_input_tensors = tuple(lifted_input_tensors or ())
 
         self.extra_traceback = False  # we do our own error wrapping
         if shape_env is None:
@@ -358,6 +362,10 @@ class GraphLowering(torch.fx.Interpreter):
 
         self.buffers: list[ir.Buffer] = []
         self.operations: list[ir.Operation] = []
+        self.chipyard_deferred_autotune_sites: list[dict[str, Any]] = []
+        self.chipyard_deferred_autotune_sites_by_id: dict[str, dict[str, Any]] = {}
+        self.chipyard_deferred_autotune_choice_callers: dict[str, list[Any]] = {}
+        self.chipyard_deferred_autotune_site_counter = 0
         self.const_output_index: dict[str, int] = (
             const_output_index if const_output_index else {}
         )

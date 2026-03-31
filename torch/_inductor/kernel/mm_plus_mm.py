@@ -11,7 +11,7 @@ from ..select_algorithm import (
 )
 from ..utils import use_aten_gemm_kernels, use_triton_template
 from ..virtualized import V
-from .mm_common import mm_args, mm_grid, mm_options
+from .mm_common import mm_args, mm_config_kwargs, mm_grid, mm_options
 
 
 aten = torch.ops.aten
@@ -19,6 +19,10 @@ aten = torch.ops.aten
 aten_mm_plus_mm = ExternKernelChoice(
     torch.ops.inductor._mm_plus_mm, "torch::inductor::_mm_plus_mm"
 )
+
+
+def _is_integer_mm_plus_mm_dot_input(mat):
+    return mat.get_dtype() in (torch.int8, torch.uint8, torch.int32)
 
 mm_plus_mm_template = TritonTemplate(
     name="mm_plus_mm",
@@ -29,9 +33,6 @@ mm_plus_mm_template = TritonTemplate(
     M = {{size("A", 0)}}
     N = {{size("B", 1)}}
     K1 = {{size("A", 1)}}
-    if M * N == 0:
-        # early exit due to zero-size input(s)
-        return
     # K2 = {{size("C", 1)}}
     stride_am = {{stride("A", 0)}}
     stride_ak = {{stride("A", 1)}}
@@ -59,17 +60,8 @@ mm_plus_mm_template = TritonTemplate(
     rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
 
-    if (((stride_am == 1 and stride_ak == M) or (stride_am == K1 and stride_ak == 1))
-        and ((stride_cm == 1 and stride_ck == M) or (stride_cm == K1 and stride_ck == 1))):
-        ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
-    else:
-        ram = rm % M
-
-    if (((stride_bk == 1 and stride_bn == K1) or (stride_bk == N and stride_bn == 1))
-        and ((stride_dk == 1 and stride_dn == K1) or (stride_dk == N and stride_dn == 1))):
-        rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
-    else:
-        rbn = rn % N
+    ram = rm % M
+    rbn = rn % N
 
     rk = tl.arange(0, BLOCK_K)
     A = A + (ram[:, None] * stride_am + rk[None, :] * stride_ak)
@@ -81,12 +73,12 @@ mm_plus_mm_template = TritonTemplate(
     for k1 in range(K1, 0, -BLOCK_K):
         # First matmul with A @ B
         if EVEN_K:
-            a = tl.load(A)
-            b = tl.load(B)
+            a = tl.load(A){% if CAST_A_TO_INT8 %}.to(tl.int8){% endif %}
+            b = tl.load(B){% if CAST_B_TO_INT8 %}.to(tl.int8){% endif %}
         else:
-            a = tl.load(A, mask=rk[None, :] < k1, other=0.)
-            b = tl.load(B, mask=rk[:, None] < k1, other=0.)
-        acc += tl.dot(a, b, allow_tf32=ALLOW_TF32)
+            a = tl.load(A, mask=rk[None, :] < k1, other=0.){% if CAST_A_TO_INT8 %}.to(tl.int8){% endif %}
+            b = tl.load(B, mask=rk[:, None] < k1, other=0.){% if CAST_B_TO_INT8 %}.to(tl.int8){% endif %}
+        acc += tl.dot(a, b, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)
         A += BLOCK_K * stride_ak
         B += BLOCK_K * stride_bk
 
@@ -94,12 +86,12 @@ mm_plus_mm_template = TritonTemplate(
 
         # Second matmul with C @ D
         if EVEN_K:
-            c = tl.load(C)
-            d = tl.load(D)
+            c = tl.load(C){% if CAST_C_TO_INT8 %}.to(tl.int8){% endif %}
+            d = tl.load(D){% if CAST_D_TO_INT8 %}.to(tl.int8){% endif %}
         else:
-            c = tl.load(C, mask=rk[None, :] < k2, other=0.)
-            d = tl.load(D, mask=rk[:, None] < k2, other=0.)
-        acc += tl.dot(c, d, allow_tf32=ALLOW_TF32)
+            c = tl.load(C, mask=rk[None, :] < k2, other=0.){% if CAST_C_TO_INT8 %}.to(tl.int8){% endif %}
+            d = tl.load(D, mask=rk[:, None] < k2, other=0.){% if CAST_D_TO_INT8 %}.to(tl.int8){% endif %}
+        acc += tl.dot(c, d, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)
         C += BLOCK_K * stride_ck
         D += BLOCK_K * stride_dk
 
@@ -148,17 +140,47 @@ def tuned_mm_plus_mm(mat1, mat2, mat3, mat4, *, layout=None):
         else []
     )
 
-    mm_configs = V.choices.get_mm_plus_mm_configs(device_type)
-    if use_triton_template(layout1):
-        for config in mm_configs():
+    integer_dot_inputs = (
+        _is_integer_mm_plus_mm_dot_input(mat1)
+        and _is_integer_mm_plus_mm_dot_input(mat2)
+        and _is_integer_mm_plus_mm_dot_input(mat3)
+        and _is_integer_mm_plus_mm_dot_input(mat4)
+    )
+    cast_a_to_int8 = integer_dot_inputs and _is_integer_mm_plus_mm_dot_input(mat1)
+    cast_b_to_int8 = integer_dot_inputs and _is_integer_mm_plus_mm_dot_input(mat2)
+    cast_c_to_int8 = integer_dot_inputs and _is_integer_mm_plus_mm_dot_input(mat3)
+    cast_d_to_int8 = integer_dot_inputs and _is_integer_mm_plus_mm_dot_input(mat4)
+    if integer_dot_inputs:
+        choices = []
+
+    if use_triton_template(layout1, enable_int32=integer_dot_inputs):
+        mm_configs = (
+            V.choices.get_int8_mm_configs(device_type)(
+                m1, n1, k1, **mm_config_kwargs(device_type, lambda m, n, k: False)
+            )
+            if integer_dot_inputs
+            else V.choices.get_mm_plus_mm_configs(device_type)()
+        )
+        for config in mm_configs:
             # see https://github.com/triton-lang/triton/issues/1298
             # BLOCK_K = K causes llvm error
             if V.graph.sizevars.statically_known_lt(config.kwargs["BLOCK_K"], k1):
+                cur_options = mm_options(
+                    config,
+                    m1,
+                    n1,
+                    k1,
+                    layout1,
+                    cast_a_to_int8=cast_a_to_int8,
+                    cast_b_to_int8=cast_b_to_int8,
+                )
+                cur_options["CAST_C_TO_INT8"] = cast_c_to_int8
+                cur_options["CAST_D_TO_INT8"] = cast_d_to_int8
                 mm_plus_mm_template.maybe_append_choice(
                     choices,
                     input_nodes=(mat1, mat2, mat3, mat4),
                     layout=layout1,
-                    **mm_options(config, m1, n1, k1, layout1),
+                    **cur_options,
                 )
 
     return autotune_select_algorithm(

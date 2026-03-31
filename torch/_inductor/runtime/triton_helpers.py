@@ -27,7 +27,19 @@ def set_driver_to_cpu():
     except Exception:
         cpu_backend = None
     if backend := triton.backends.backends.get(cpu_backend, None):
-        if isinstance(driver.active, backend.driver):
+        # Avoid forcing default-driver discovery (which can fail when no backend
+        # reports is_active=True on CPU-only setups).
+        current = getattr(driver, "_active", None)
+        if current is None:
+            try:
+                current = driver.active
+            except Exception:
+                current = None
+        if (
+            isinstance(current, backend.driver)
+            or hasattr(current, "_obj")
+            and isinstance(current._obj, backend.driver)
+        ):
             # Don't re-initialize backend if it is already active
             return
         driver.set_active(backend.driver())

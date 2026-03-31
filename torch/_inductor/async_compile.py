@@ -356,7 +356,8 @@ class AsyncCompile:
             env_vars = ["TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR"]
             extra_env = {v: os.environ[v] for v in env_vars if v in os.environ}
             extra_config = {
-                "use_static_cuda_launcher": torch._inductor.config.use_static_cuda_launcher
+                "use_static_cuda_launcher": torch._inductor.config.use_static_cuda_launcher,
+                "cpu_backend": torch._inductor.config.cpu_backend,
             }
 
             task = self.process_pool().submit(

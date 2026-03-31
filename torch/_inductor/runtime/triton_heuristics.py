@@ -803,6 +803,8 @@ class CachingAutotuner(KernelInterface):
             return do_bench_using_profiling(kernel_call, warmup=10, rep=40)
 
         if self.device_props.type == "cpu":
+            if torch._inductor.config.cpu_backend == "triton_chipyard":
+                return benchmarker.benchmark_cpu(kernel_call, warmup=0)
             return benchmarker.benchmark_cpu(kernel_call)
 
         return benchmarker.benchmark_gpu(kernel_call, rep=40)

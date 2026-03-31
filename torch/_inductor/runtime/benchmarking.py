@@ -126,7 +126,8 @@ class Benchmarker:
                     break
             return timings
 
-        run_for(warmup)
+        if warmup > 0:
+            run_for(warmup)
         return median(run_for(rep))
 
     @time_and_count
