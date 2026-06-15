@@ -760,6 +760,7 @@ def convolution(
         and not transposed
         and is_zeros(output_padding)
         and not is_strict_depthwise
+        and False
     ):
         # The im2col path lowers through mm/addmm/bmm, which already support
         # integer dot inputs via the int32-accumulating GEMM templates.

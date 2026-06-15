@@ -8,12 +8,24 @@ import pprint
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 
 from ...codecache import output_code_log
 from .chipyard_codegen_utils import chipyard_artifact_dir, chipyard_write
+
+
+_BLOCK_MASK_FIELD_BY_SIGNATURE_NAME = {
+    "KV_NUM_BLKS": "kv_num_blocks",
+    "KV_IDX": "kv_indices",
+    "FULL_KV_NUM_BLKS": "full_kv_num_blocks",
+    "FULL_KV_IDX": "full_kv_indices",
+    "arg_KV_NUM_BLKS": "kv_num_blocks",
+    "arg_KV_IDX": "kv_indices",
+    "arg_FULL_KV_NUM_BLKS": "full_kv_num_blocks",
+    "arg_FULL_KV_IDX": "full_kv_indices",
+}
 
 
 def _tensor_to_storage_bytes(tensor: torch.Tensor) -> bytes:
@@ -55,6 +67,115 @@ def _materialize_model_spec(
         return json.load(spec_file)
 
 
+def _is_block_mask_like(value: Any) -> bool:
+    return all(
+        hasattr(value, field)
+        for field in (
+            "kv_num_blocks",
+            "kv_indices",
+            "full_kv_num_blocks",
+            "full_kv_indices",
+        )
+    )
+
+
+def _torch_dtype_from_name(dtype_name: str) -> torch.dtype:
+    attr = dtype_name.split(".")[-1]
+    dtype = getattr(torch, attr, None)
+    if not isinstance(dtype, torch.dtype):
+        raise ValueError(f"Unsupported torch dtype string: {dtype_name}")
+    return dtype
+
+
+def _zero_tensor_from_buffer_plan(buffer_plan: dict[str, Any]) -> torch.Tensor:
+    dtype = _torch_dtype_from_name(str(buffer_plan.get("dtype", "torch.int32")))
+    size = [int(x) for x in buffer_plan.get("size_hint", [])]
+    if not size:
+        return torch.zeros((), dtype=dtype)
+    return torch.zeros(size, dtype=dtype)
+
+
+def _block_mask_input_fields(model_spec: dict[str, Any]) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for step in model_spec.get("steps", []):
+        if not isinstance(step, dict) or step.get("kind") != "launch":
+            continue
+        signature_names = step.get("triton_meta", {}).get("signature_names", [])
+        call_args = step.get("call_args", [])
+        if not isinstance(signature_names, list) or not isinstance(call_args, list):
+            continue
+        for index, signature_name in enumerate(signature_names):
+            field = _BLOCK_MASK_FIELD_BY_SIGNATURE_NAME.get(str(signature_name))
+            if field is None or index >= len(call_args):
+                continue
+            call_arg = call_args[index]
+            if not isinstance(call_arg, dict) or call_arg.get("kind") != "graph_input":
+                continue
+            name = str(call_arg.get("name", ""))
+            if name:
+                previous = fields.setdefault(name, field)
+                if previous != field:
+                    raise ValueError(
+                        f"Conflicting BlockMask field mapping for Chipyard input {name!r}: "
+                        f"{previous!r} vs {field!r}"
+                    )
+    return fields
+
+
+def _first_block_mask_like(values: Sequence[Any]) -> Any:
+    for value in values:
+        if _is_block_mask_like(value):
+            return value
+    return None
+
+
+def _block_mask_tensor(
+    block_mask: Any,
+    field: str,
+    *,
+    name: str,
+    buffer_plan: dict[str, Any],
+) -> torch.Tensor:
+    tensor = getattr(block_mask, field, None)
+    if tensor is None:
+        if field.startswith("full_"):
+            return _zero_tensor_from_buffer_plan(buffer_plan)
+        raise ValueError(f"BlockMask field {field!r} is missing for Chipyard input {name!r}")
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(
+            f"BlockMask field {field!r} for Chipyard input {name!r} must be a "
+            f"torch.Tensor, got {type(tensor)}"
+        )
+    return tensor
+
+
+def _expand_block_mask_inputs(
+    model_spec: dict[str, Any],
+    named_inputs: dict[str, Any],
+) -> dict[str, Any]:
+    block_mask = _first_block_mask_like(tuple(named_inputs.values()))
+    if block_mask is None:
+        return named_inputs
+
+    field_by_name = _block_mask_input_fields(model_spec)
+    if not field_by_name:
+        return named_inputs
+
+    buffer_plan_map = _buffer_plan_map(model_spec)
+    expanded = dict(named_inputs)
+    for name, field in field_by_name.items():
+        value = expanded.get(name)
+        if value is not None and not _is_block_mask_like(value):
+            continue
+        expanded[name] = _block_mask_tensor(
+            block_mask,
+            field,
+            name=name,
+            buffer_plan=buffer_plan_map.get(name, {}),
+        )
+    return expanded
+
+
 def _normalize_named_inputs(
     model_spec: dict[str, Any],
     args: Mapping[str, Any] | Sequence[Any],
@@ -83,6 +204,29 @@ def _normalize_named_inputs(
         return {
             name: value for name, value in zip(tensor_input_names, args)
         }
+
+    block_mask = _first_block_mask_like(args)
+    field_by_name = _block_mask_input_fields(model_spec) if block_mask is not None else {}
+    if field_by_name:
+        ordered_names = [
+            str(name)
+            for name in (
+                tensor_input_names
+                if tensor_input_names
+                else input_order
+            )
+        ]
+        non_block_mask_args = [value for value in args if not _is_block_mask_like(value)]
+        non_block_mask_names = [
+            name for name in ordered_names if name not in field_by_name
+        ]
+        if len(non_block_mask_args) == len(non_block_mask_names):
+            named_inputs = {
+                name: value
+                for name, value in zip(non_block_mask_names, non_block_mask_args)
+            }
+            named_inputs["__chipyard_block_mask__"] = block_mask
+            return named_inputs
 
     raise ValueError(
         "Could not map positional inputs to the Chipyard model spec. "
@@ -142,6 +286,23 @@ def _validate_input_tensor(
     return storage_bytes
 
 
+def prepare_chipyard_named_inputs(
+    model_spec: Mapping[str, Any] | str | os.PathLike[str],
+    args: Mapping[str, Any] | Sequence[Any],
+    *,
+    pack_input_fn: Optional[Callable[[str, Any], Any]] = None,
+) -> dict[str, Any]:
+    materialized_spec = _materialize_model_spec(model_spec)
+    named_inputs = _normalize_named_inputs(materialized_spec, args)
+    named_inputs = _expand_block_mask_inputs(materialized_spec, named_inputs)
+    if pack_input_fn is not None:
+        named_inputs = {
+            name: pack_input_fn(name, value)
+            for name, value in named_inputs.items()
+        }
+    return named_inputs
+
+
 def write_chipyard_inputs_bin(
     model_spec: Mapping[str, Any] | str | os.PathLike[str],
     args: Mapping[str, Any] | Sequence[Any],
@@ -149,7 +310,7 @@ def write_chipyard_inputs_bin(
 ) -> str:
     materialized_spec = _materialize_model_spec(model_spec)
 
-    named_inputs = _normalize_named_inputs(materialized_spec, args)
+    named_inputs = prepare_chipyard_named_inputs(materialized_spec, args)
     buffer_plan_map = _buffer_plan_map(materialized_spec)
     input_plans = materialized_spec.get("inputs", [])
     if not isinstance(input_plans, list):

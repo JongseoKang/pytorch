@@ -139,7 +139,7 @@ def noop_mask(
     return batch.new_ones(size=(), dtype=torch.bool, device=batch.device)
 
 
-_DEFAULT_SPARSE_BLOCK_SIZE = 128
+_DEFAULT_SPARSE_BLOCK_SIZE = 64
 _LARGE_SPARSE_BLOCK_SIZE = 1 << 30
 
 

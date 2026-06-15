@@ -364,6 +364,7 @@ class GraphLowering(torch.fx.Interpreter):
         self.operations: list[ir.Operation] = []
         self.chipyard_deferred_autotune_sites: list[dict[str, Any]] = []
         self.chipyard_deferred_autotune_sites_by_id: dict[str, dict[str, Any]] = {}
+        self.chipyard_deferred_autotune_sites_by_key: dict[str, dict[str, Any]] = {}
         self.chipyard_deferred_autotune_choice_callers: dict[str, list[Any]] = {}
         self.chipyard_deferred_autotune_site_counter = 0
         self.const_output_index: dict[str, int] = (

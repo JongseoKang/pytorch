@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import math
+import os
 from functools import partial
 from threading import Lock
 from typing import Any, Callable, TYPE_CHECKING
@@ -33,6 +34,9 @@ class BaseConfig:
     block_k: int
     num_stages: int
     num_warps: int
+    gemmini_tile_i: int | None = dataclasses.field(default=None, kw_only=True)
+    gemmini_tile_j: int | None = dataclasses.field(default=None, kw_only=True)
+    gemmini_tile_k: int | None = dataclasses.field(default=None, kw_only=True)
 
 
 @dataclasses.dataclass
@@ -421,7 +425,7 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
         """
         Finalizes configs after scaling, applying additional constraints.
         """
-        used: OrderedSet[tuple[int, ...]] = OrderedSet()
+        used: OrderedSet[tuple[Any, ...]] = OrderedSet()
 
         max_mm_configs = config.test_configs.max_mm_configs
 
@@ -430,7 +434,7 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
             num_warps = min(conf.num_warps, conf.block_m * conf.block_n // 256)
 
             # Construct key for finding duplicate configs
-            key: tuple[int, ...] = (
+            key: tuple[Any, ...] = (
                 conf.block_m,
                 conf.block_n,
                 conf.block_k,
@@ -442,6 +446,12 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
             group_m = getattr(conf, "group_m", None)
             if group_m is not None:
                 key += (group_m,)
+            if conf.gemmini_tile_i is not None:
+                key += (conf.gemmini_tile_i,)
+            if conf.gemmini_tile_j is not None:
+                key += (conf.gemmini_tile_j,)
+            if conf.gemmini_tile_k is not None:
+                key += (conf.gemmini_tile_k,)
 
             if key not in used and (
                 max_mm_configs is None or len(used) < max_mm_configs
@@ -456,6 +466,12 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
                 }
                 if group_m is not None:
                     kwargs["GROUP_M"] = group_m
+                if conf.gemmini_tile_i is not None:
+                    kwargs["gemmini_tile_i"] = conf.gemmini_tile_i
+                if conf.gemmini_tile_j is not None:
+                    kwargs["gemmini_tile_j"] = conf.gemmini_tile_j
+                if conf.gemmini_tile_k is not None:
+                    kwargs["gemmini_tile_k"] = conf.gemmini_tile_k
                 yield self.triton_config(**kwargs)
 
     def _scale_mm_configs(
@@ -689,9 +705,56 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
 
 
 class CPUConfigHeuristic(BaseConfigHeuristic):
+    _CHIPYARD_GEMMINI_BANK_NUM = 4
+    _CHIPYARD_GEMMINI_MIN_UTIL_NUMERATOR = 7
+    _CHIPYARD_GEMMINI_MIN_UTIL_DENOMINATOR = 10
+    _CHIPYARD_GEMMINI_RELAXED_TOPK = 80
+    _CHIPYARD_GEMMINI_FOCUS_DEFAULT_ONLY_BLOCKS = True
+
     @staticmethod
     def _use_triton_chipyard_candidates() -> bool:
         return config.cpu_backend == "triton_chipyard"
+
+    @staticmethod
+    def _env_flag_enabled(name: str) -> bool:
+        return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+    @staticmethod
+    def _positive_int_env(name: str) -> int | None:
+        raw = os.getenv(name)
+        if raw is None or raw.strip() == "":
+            return None
+        try:
+            value = int(raw, 0)
+        except ValueError:
+            return None
+        return value if value > 0 else None
+
+    @staticmethod
+    def _gemmini_type_env(name: str) -> str | None:
+        value = os.getenv(name, "").strip()
+        return value if value in ("f32", "bf16", "i8", "i32") else None
+
+    @classmethod
+    def _use_gemmini_max_autotune_candidates(cls) -> bool:
+        return (
+            cls._use_triton_chipyard_candidates()
+            and cls._env_flag_enabled("TRITON_CHIPYARD_USE_GEMMINI")
+            and cls._env_flag_enabled("TORCHINDUCTOR_GEMMINI_MAX_AUTOTUNE")
+        )
+
+    @classmethod
+    def _chipyard_gemmini_env_config(cls) -> tuple[int, int, int] | None:
+        dim = cls._positive_int_env("TRITON_CHIPYARD_GEMMINI_DIM")
+        bank_rows = cls._positive_int_env("TRITON_CHIPYARD_GEMMINI_BANK_ROWS")
+        acc_rows = cls._positive_int_env("TRITON_CHIPYARD_GEMMINI_ACC_ROWS")
+        elem_t = cls._gemmini_type_env("TRITON_CHIPYARD_GEMMINI_ELEM_T")
+        acc_t = cls._gemmini_type_env("TRITON_CHIPYARD_GEMMINI_ACC_T")
+        if dim is None or bank_rows is None or acc_rows is None:
+            return None
+        if elem_t is None or acc_t is None:
+            return None
+        return dim, bank_rows, acc_rows
 
     @staticmethod
     def _chipyard_bump_block(block: int) -> int:
@@ -715,6 +778,144 @@ class CPUConfigHeuristic(BaseConfigHeuristic):
             num_warps=1,
         )
 
+    @classmethod
+    def _chipyard_gemmini_capacity_valid_tiles(
+        cls, conf: BaseConfig, dim: int, bank_rows: int, acc_rows: int
+    ) -> list[tuple[int, int, int, int, int]]:
+        max_tile_i = math.ceil(conf.block_m / dim)
+        max_tile_j = math.ceil(conf.block_n / dim)
+        max_tile_k = math.ceil(conf.block_k / dim)
+        max_spad_rows = cls._CHIPYARD_GEMMINI_BANK_NUM * bank_rows // 2
+        max_acc_rows = acc_rows // 2
+        if max_spad_rows <= 0 or max_acc_rows <= 0:
+            return []
+
+        candidates = []
+        for tile_i in range(1, max_tile_i + 1):
+            for tile_j in range(1, max_tile_j + 1):
+                for tile_k in range(1, max_tile_k + 1):
+                    spad_rows = (tile_i * tile_k + tile_k * tile_j) * dim
+                    acc_rows_used = tile_i * tile_j * dim
+                    if spad_rows > max_spad_rows or acc_rows_used > max_acc_rows:
+                        continue
+                    candidates.append(
+                        (tile_i, tile_j, tile_k, spad_rows, acc_rows_used)
+                    )
+        return candidates
+
+    @classmethod
+    def _chipyard_gemmini_has_strict_explicit_tile(
+        cls, conf: BaseConfig, dim: int, bank_rows: int, acc_rows: int
+    ) -> bool:
+        max_spad_rows = cls._CHIPYARD_GEMMINI_BANK_NUM * bank_rows // 2
+        max_acc_rows = acc_rows // 2
+        for _, _, _, spad_rows, acc_rows_used in (
+            cls._chipyard_gemmini_capacity_valid_tiles(
+                conf, dim, bank_rows, acc_rows
+            )
+        ):
+            if (
+                spad_rows * cls._CHIPYARD_GEMMINI_MIN_UTIL_DENOMINATOR
+                < max_spad_rows * cls._CHIPYARD_GEMMINI_MIN_UTIL_NUMERATOR
+            ):
+                continue
+            if (
+                acc_rows_used * cls._CHIPYARD_GEMMINI_MIN_UTIL_DENOMINATOR
+                < max_acc_rows * cls._CHIPYARD_GEMMINI_MIN_UTIL_NUMERATOR
+            ):
+                continue
+            return True
+        return False
+
+    @classmethod
+    def _chipyard_gemmini_autotune_variants(
+        cls, conf: BaseConfig, dim: int, bank_rows: int, acc_rows: int
+    ) -> list[BaseConfig]:
+        variants = [
+            dataclasses.replace(
+                conf, gemmini_tile_i=0, gemmini_tile_j=0, gemmini_tile_k=0
+            )
+        ]
+        candidates = cls._chipyard_gemmini_capacity_valid_tiles(
+            conf, dim, bank_rows, acc_rows
+        )
+        candidates.sort(
+            key=lambda tile: (
+                tile[3],
+                tile[0] * tile[1],
+                tile[2],
+                -abs(tile[0] - tile[1]),
+                tile[0],
+                tile[1],
+            ),
+            reverse=True,
+        )
+        for tile_i, tile_j, tile_k, _, _ in candidates[
+            : cls._CHIPYARD_GEMMINI_RELAXED_TOPK
+        ]:
+            variants.append(
+                dataclasses.replace(
+                    conf,
+                    gemmini_tile_i=tile_i,
+                    gemmini_tile_j=tile_j,
+                    gemmini_tile_k=tile_k,
+                )
+            )
+        return variants
+
+    @staticmethod
+    def _chipyard_gemmini_large_mm_configs() -> list[BaseConfig]:
+        # GemmConfig is ordered as (BLOCK_M, BLOCK_N, BLOCK_K).  The comments use
+        # (BLOCK_M, BLOCK_K, BLOCK_N), which matches the Chipyard dump metadata.
+        return [
+            GemmConfig(64, 64, 512, 1, 1),  # (64, 512, 64)
+            GemmConfig(256, 64, 256, 1, 1),  # (256, 256, 64)
+        ]
+
+    @staticmethod
+    def _dedupe_flex_configs(configs: list[FlexConfig]) -> list[FlexConfig]:
+        deduped: list[FlexConfig] = []
+        seen: set[tuple[int, int, int, int]] = set()
+        for conf in configs:
+            key = (conf.block_m, conf.block_n, conf.num_stages, conf.num_warps)
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(conf)
+        return deduped
+
+    def get_flex_attn_fwd_configs(self, head_dim: int, dtype: Any) -> list[FlexConfig]:
+        if not self._use_triton_chipyard_candidates():
+            return super().get_flex_attn_fwd_configs(head_dim, dtype)
+
+        candidates = [
+            FlexConfig(32, 64, 1, 1),
+            FlexConfig(16, 64, 1, 1),
+            FlexConfig(32, 32, 1, 1),
+            FlexConfig(16, 32, 1, 1),
+            FlexConfig(32, 16, 1, 1),
+            FlexConfig(64, 64, 1, 1),
+            FlexConfig(64, 32, 1, 1),
+        ]
+
+        if head_dim > 128 and dtype == torch.float32:
+            candidates.insert(0, FlexConfig(32, 32, 1, 1))
+            candidates.insert(1, FlexConfig(16, 64, 1, 1))
+
+        return self._dedupe_flex_configs(candidates)
+
+    def get_flex_decode_configs(
+        self, head_dim: int, dtype: Any
+    ) -> list[FlexDecodeConfig]:
+        if not self._use_triton_chipyard_candidates():
+            return super().get_flex_decode_configs(head_dim, dtype)
+
+        return [
+            FlexDecodeConfig(block_n=64, num_stages=1, num_warps=1),
+            FlexDecodeConfig(block_n=32, num_stages=1, num_warps=1),
+            FlexDecodeConfig(block_n=128, num_stages=1, num_warps=1),
+        ]
+
     def preprocess_mm_configs(
         self,
         m: int,
@@ -728,16 +929,50 @@ class CPUConfigHeuristic(BaseConfigHeuristic):
     ) -> Generator[TritonConfig, None, None]:
         if self._use_triton_chipyard_candidates():
             adjusted_configs = [self._chipyard_adjust_config(conf) for conf in configs]
-            return super().preprocess_mm_configs(
+            gemmini_env_config = (
+                self._chipyard_gemmini_env_config()
+                if self._use_gemmini_max_autotune_candidates()
+                else None
+            )
+            if gemmini_env_config is not None:
+                adjusted_configs.extend(self._chipyard_gemmini_large_mm_configs())
+
+            scaled_configs = self._scale_mm_configs(
                 m,
                 n,
                 k,
                 adjusted_configs,
-                has_int8_tensor=has_int8_tensor,
                 scale=1,
+                has_int8_tensor=has_int8_tensor,
                 exclude=lambda m, n, k: False,
-                dtype_size=dtype_size,
             )
+            if config.max_autotune_gemm_search_space == "EXHAUSTIVE":
+                assert dtype_size > 0, "dtype_size must be provided for exhaustive search"
+                scaled_configs = self._prune_exhaustive_configs(
+                    scaled_configs, dtype_size
+                )
+
+            if gemmini_env_config is not None:
+                dim, bank_rows, acc_rows = gemmini_env_config
+                if self._CHIPYARD_GEMMINI_FOCUS_DEFAULT_ONLY_BLOCKS:
+                    # Temporary experiment mode: skip block shapes that already had
+                    # explicit candidates under the strict global 70% SPM/ACC filter.
+                    scaled_configs = [
+                        conf
+                        for conf in scaled_configs
+                        if not self._chipyard_gemmini_has_strict_explicit_tile(
+                            conf, dim, bank_rows, acc_rows
+                        )
+                    ]
+                scaled_configs = [
+                    variant
+                    for conf in scaled_configs
+                    for variant in self._chipyard_gemmini_autotune_variants(
+                        conf, dim, bank_rows, acc_rows
+                    )
+                ]
+
+            return self._finalize_mm_configs(scaled_configs)
         return super().preprocess_mm_configs(
             m,
             n,
@@ -753,6 +988,17 @@ class CPUConfigHeuristic(BaseConfigHeuristic):
         if self._use_triton_chipyard_candidates():
             return partial(self._finalize_mm_configs, configs=[])
         return super().get_extra_mm_configs()
+
+    def get_conv_configs(self) -> partial[Generator[TritonConfig, None, None]]:
+        if not self._use_triton_chipyard_candidates():
+            return super().get_conv_configs()
+
+        configs = self.conv_configs + [
+            ConvConfig(64, 64, 64, 1, 1),
+            ConvConfig(32, 64, 64, 1, 1),
+            ConvConfig(64, 32, 64, 1, 1),
+        ]
+        return partial(self.preprocess_mm_configs, configs=configs)
 
 
 class CUDAConfigHeuristic(BaseConfigHeuristic):

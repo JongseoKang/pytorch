@@ -294,6 +294,7 @@ def _build_script_source(
         f'RUNNER_CPP="${{SCRIPT_DIR}}/{runner_cpp_name}"',
         f'OUTPUT_ELF="${{SCRIPT_DIR}}/{output_name}"',
         "mkdir -p \"$(dirname \"${OUTPUT_ELF}\")\"",
+        'CHIPYARD_OMP_NUM_THREADS="${CHIPYARD_OMP_NUM_THREADS:-4}"',
         "",
         "KERNEL_OBJECTS=()",
         object_lines if object_lines else "",
@@ -329,10 +330,12 @@ def _build_script_source(
             '  "${MLIR_LIB_DIR}/ExecutionEngine/CRunnerUtils.cpp" \\',
             '  "${MLIR_LIB_DIR}/ExecutionEngine/RunnerUtils.cpp" \\',
             '  "${MLIR_LIB_DIR}/ExecutionEngine/Float16bits.cpp" \\',
-            '  -lm \\',
+            '  -lm -fopenmp \\',
+            '  -Wl,--allow-multiple-definition \\',
             '  -I"${MLIR_INCLUDE_DIR}" -I"${LLVM_INCLUDE_DIR}" \\',
             '  -march="${RISCV_MARCH}" -mabi="${RISCV_MABI}" \\',
-            '  -O2 -std=c++17 -static -o "${OUTPUT_ELF}"',
+            '  -DCHIPYARD_OMP_NUM_THREADS="${CHIPYARD_OMP_NUM_THREADS}" \\',
+            '  -O2 -std=c++17 -o "${OUTPUT_ELF}"',
             "",
         ]
     )

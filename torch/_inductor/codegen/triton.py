@@ -1878,7 +1878,11 @@ class TritonChipyardOverrides(TritonOverrides):
     @staticmethod
     @maybe_upcast_float32()
     def tanh(x):
-        return f"((1.0 - tl.exp(-2.0*({x}))) / (1.0 + tl.exp(-2.0*({x}))))"
+        sign = f"(({x}) < 0.0)"
+        a = f"tl.where({sign}, -({x}), ({x}))"
+        e = TritonChipyardOverrides.exp(f"(-2.0 * {a})")
+        y = f"((1.0 - {e}) / (1.0 + {e}))"
+        return f"tl.where({sign}, -({y}), {y})"
 
     @staticmethod
     def signbit(x, dtype=None):

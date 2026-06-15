@@ -97,6 +97,9 @@ def _masked_load_other_value(dtype: torch.dtype) -> Union[int, float]:
 VERIFY: dict[str, Any] = {}
 PRINT_AUTOTUNE = True
 DEBUG = False
+TRITON_TEMPLATE_BACKEND_ONLY_META_KEYS = frozenset(
+    ("gemmini_tile_i", "gemmini_tile_j", "gemmini_tile_k")
+)
 
 
 def _is_triton_chipyard_cpu_backend(device: Optional[torch.device] = None) -> bool:
@@ -146,24 +149,9 @@ def _benchmark_chipyard_cycles(
     return median(timings)
 
 
-def _chipyard_tile_priority(block_m: int, block_k: int, block_n: int) -> int:
-    if min(block_m, block_k, block_n) <= 0:
-        return 0
-    gemmini_tile = 16
-    aligned_dims = sum(
-        int(dim % gemmini_tile == 0) for dim in (block_m, block_k, block_n)
-    )
-    return aligned_dims * 1_000_000_000 + (block_m * block_k * block_n)
-
-
 def _choice_timing_key(choice, timings) -> tuple[Any, ...]:
     timing = timings[choice]
-    tile_priority = 0
-    if isinstance(choice, TritonTemplateCaller):
-        info = choice.info_dict()
-        if info.get("uses_tl_dot"):
-            tile_priority = int(info.get("tile_priority", 0))
-    return (timing, -tile_priority, choice.hash_key())
+    return (timing, choice.hash_key())
 
 
 def _timing_unit(choices: Sequence[Any]) -> str:
@@ -202,6 +190,59 @@ def _chipyard_irnode_summary(node: Any) -> dict[str, Any]:
     if offset is not None:
         summary["offset"] = sympy.sstr(offset)
     return summary
+
+
+def _chipyard_semantic_irnode_summary(node: Any) -> dict[str, Any]:
+    summary = _chipyard_irnode_summary(node)
+    summary.pop("name", None)
+    return summary
+
+
+def _chipyard_choice_semantic_summary(choice: Any) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "type": type(choice).__name__,
+        "hash_key": str(choice.hash_key()),
+    }
+    kernel_hash_key = getattr(choice, "kernel_hash_key", None)
+    if callable(kernel_hash_key):
+        try:
+            summary["kernel_hash_key"] = str(kernel_hash_key())
+        except Exception:
+            pass
+    if isinstance(choice, TritonTemplateCaller):
+        summary["kernel_name"] = str(choice.bmreq.kernel_name)
+        summary["num_stages"] = int(choice.bmreq.num_stages)
+        summary["num_warps"] = int(choice.bmreq.num_warps)
+        summary["extra_args"] = [
+            sympy.sstr(arg) if isinstance(arg, sympy.Basic) else repr(arg)
+            for arg in choice.bmreq.extra_args
+        ]
+    return summary
+
+
+def _chipyard_deferred_autotune_site_key(
+    name: str,
+    choices: list[ChoiceCaller],
+    input_nodes: Any,
+    layout: Any,
+) -> str:
+    layout_summary = _chipyard_semantic_irnode_summary(layout)
+    layout_summary["device"] = str(layout.device)
+    key_payload = {
+        "name": str(name),
+        "device": str(layout.device),
+        "layout": layout_summary,
+        "inputs": [_chipyard_semantic_irnode_summary(node) for node in input_nodes],
+        "choices": [_chipyard_choice_semantic_summary(choice) for choice in choices],
+    }
+    digest = hashlib.sha256(
+        json.dumps(
+            key_payload,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()[:16]
+    return f"{name}_{digest}"
 
 
 if TYPE_CHECKING:
@@ -626,6 +667,10 @@ class TritonTemplateKernel(TritonKernel):
             triton_meta["waves_per_eu"] = waves_per_eu
         if kpack:
             triton_meta["kpack"] = kpack
+        for key in ("gemmini_tile_i", "gemmini_tile_j", "gemmini_tile_k"):
+            value = self.meta.get(key, None)
+            if value is not None:
+                triton_meta[key] = value
         chipyard_autotune_site_id = getattr(
             self.output_node, "chipyard_autotune_site_id", None
         )
@@ -1506,6 +1551,8 @@ class TritonTemplate(KernelTemplate):
         defines = StringIO()
 
         for name, val in kwargs.items():
+            if name in TRITON_TEMPLATE_BACKEND_ONLY_META_KEYS:
+                continue
             defines.write(f"{name} : tl.constexpr = {val}\n")
         defines = defines.getvalue()
 
@@ -1845,10 +1892,12 @@ class TritonTemplate(KernelTemplate):
             log_info["num_warps"] = num_warps
         if result.uses_tl_dot:
             log_info["uses_tl_dot"] = True
-            log_info["tile_priority"] = _chipyard_tile_priority(block_m, block_k, block_n)
             log_info["dot_operand_dtypes"] = [
                 str(node.get_dtype()) for node in full_input_nodes[:2]
             ]
+            for key in ("gemmini_tile_i", "gemmini_tile_j", "gemmini_tile_k"):
+                if kwargs.get(key) is not None:
+                    log_info[key] = int(kwargs[key])
 
         return TritonTemplateCaller(
             kernel_hash_name,
@@ -2023,8 +2072,6 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
             num_stages = info["num_stages"]
             num_warps = info["num_warps"]
             suffix += f"_numstages={num_stages}_numwarps={num_warps}"
-        if info.get("uses_tl_dot"):
-            suffix += f"_tilepriority={info.get('tile_priority', 0)}"
         return (
             f"type={type_name}_BLOCK-M={BLOCK_M}_BLOCK-K={BLOCK_K}_BLOCK-N={BLOCK_N}"
             f"{suffix}"
@@ -2362,10 +2409,30 @@ class AlgorithmSelectorCache(PersistentCache):
     ) -> Optional[str]:
         if not hasattr(V.graph, "chipyard_deferred_autotune_sites"):
             return None
+        site_key = _chipyard_deferred_autotune_site_key(
+            name,
+            choices,
+            input_nodes,
+            layout,
+        )
+        site_entries_by_key = getattr(
+            V.graph, "chipyard_deferred_autotune_sites_by_key", None
+        )
+        if isinstance(site_entries_by_key, dict):
+            existing_site_entry = site_entries_by_key.get(site_key)
+            if isinstance(existing_site_entry, dict):
+                existing_site_id = str(existing_site_entry.get("site_id", ""))
+                if existing_site_id:
+                    choice_callers_by_site = getattr(
+                        V.graph, "chipyard_deferred_autotune_choice_callers", None
+                    )
+                    if isinstance(choice_callers_by_site, dict):
+                        choice_callers_by_site[existing_site_id] = list(choices)
+                    return existing_site_id
         site_index = int(
             getattr(V.graph, "chipyard_deferred_autotune_site_counter", 0)
         )
-        site_id = f"{name}_{site_index}"
+        site_id = f"{site_key}_{site_index}"
         V.graph.chipyard_deferred_autotune_site_counter = site_index + 1
         default_choice_index = next(
             (
@@ -2405,6 +2472,7 @@ class AlgorithmSelectorCache(PersistentCache):
         layout_summary["device"] = str(layout.device)
         site_entry = {
             "site_id": site_id,
+            "site_key": site_key,
             "name": str(name),
             "device": str(layout.device),
             "layout": layout_summary,
@@ -2424,6 +2492,8 @@ class AlgorithmSelectorCache(PersistentCache):
         )
         if isinstance(site_entries_by_id, dict):
             site_entries_by_id[site_id] = site_entry
+        if isinstance(site_entries_by_key, dict):
+            site_entries_by_key[site_key] = site_entry
         choice_callers_by_site = getattr(
             V.graph, "chipyard_deferred_autotune_choice_callers", None
         )
@@ -3302,7 +3372,9 @@ class AlgorithmSelectorCache(PersistentCache):
                 "BLOCK_N": BLOCK_N,
                 "num_stages": info.get("num_stages"),
                 "num_warps": info.get("num_warps"),
-                "tile_priority": info.get("tile_priority"),
+                "gemmini_tile_i": info.get("gemmini_tile_i"),
+                "gemmini_tile_j": info.get("gemmini_tile_j"),
+                "gemmini_tile_k": info.get("gemmini_tile_k"),
                 "dot_operand_dtypes": info.get("dot_operand_dtypes", []),
             }
 

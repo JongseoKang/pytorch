@@ -340,6 +340,47 @@ def load_checked_2d(
         return tl.load(ptr)
 """
 
+chipyard_compute_next_offset_func = r"""
+@triton.jit
+def chipyard_get_offset_for_next_block(
+    loop_iter, col_indices, total_blocks,
+    SPARSE_BLOCK, SPARSE_BLOCK_MULTIPLE, BLOCK,
+    BLOCKS_ARE_CONTIGUOUS: tl.constexpr
+):
+    if BLOCKS_ARE_CONTIGUOUS:
+        return BLOCK
+    cur_block_idx = loop_iter // SPARSE_BLOCK_MULTIPLE
+    cur_block = tl.load(col_indices + cur_block_idx)
+    next_block = tl.load(
+        col_indices + cur_block_idx + 1,
+        mask=cur_block_idx + 1 < total_blocks,
+        other=cur_block,
+    )
+    needs_jump = (loop_iter + 1) % SPARSE_BLOCK_MULTIPLE == 0
+    jump_to_block = (
+        (next_block - cur_block) * SPARSE_BLOCK
+        - (SPARSE_BLOCK_MULTIPLE - 1) * BLOCK
+    )
+    offset = jump_to_block * needs_jump + (1 - needs_jump) * BLOCK
+    return offset
+"""
+
+chipyard_load_2d_tile = r"""
+@triton.jit
+def chipyard_load_2d_tile(
+    base,
+    offs_0,
+    offs_1,
+    stride_0,
+    stride_1,
+    limit_0,
+    limit_1,
+):
+    ptrs = base + offs_0[:, None] * stride_0 + offs_1[None, :] * stride_1
+    mask = (offs_0[:, None] < limit_0) & (offs_1[None, :] < limit_1)
+    return tl.load(ptrs, mask=mask, other=0.0)
+"""
+
 compute_flex_attention = r"""
 {{def_kernel("Q", "K", "V", "LSE", "KV_NUM_BLKS", "KV_IDX", "FULL_KV_NUM_BLKS", "FULL_KV_IDX")}}
     # Sub notation for this kernel:
@@ -800,6 +841,299 @@ def forward_block_mn(
 
 """
 
+chipyard_compute_flex_attention = r"""
+{{def_kernel("Q", "K", "V", "LSE", "KV_NUM_BLKS", "KV_IDX", "FULL_KV_NUM_BLKS", "FULL_KV_IDX")}}
+    # Chipyard keeps the FlexAttention kernel signature/layout contract, but
+    # uses only raw tl.load/tl.store pointer arithmetic in the forward path.
+    tl.static_assert(SPARSE_Q_BLOCK_SIZE >= BLOCK_M and SPARSE_Q_BLOCK_SIZE % BLOCK_M == 0)
+    tl.static_assert(SPARSE_KV_BLOCK_SIZE >= BLOCK_N and SPARSE_KV_BLOCK_SIZE % BLOCK_N == 0)
+
+    stride_qz, stride_qh, stride_qm, stride_qk = {{stride("Q")}}
+    stride_kz, stride_kh, stride_kn, stride_kk = {{stride("K")}}
+    stride_vz, stride_vh, stride_vn, stride_vk = {{stride("V")}}
+
+    ZQ = {{size("Q", 0)}}
+    HQ = {{size("Q", 1)}}
+    Q_LEN = {{size("Q", 2)}}
+    ZKV = {{size("K", 0)}}
+    KV_LEN = {{size("K", 2)}}
+
+    MATMUL_PRECISION = Q.dtype.element_ty
+
+    q_start = tl.program_id(0)
+    off_zq = tl.program_id(1) // HQ
+    off_hq = tl.program_id(1) % HQ
+
+    off_zkv = off_zq % ZKV
+    off_hkv = off_hq // GQA_SHARED_HEADS
+
+    q_offset = off_zq * stride_qz + off_hq * stride_qh
+    k_offset = off_zkv * stride_kz + off_hkv * stride_kh
+    v_offset = off_zkv * stride_vz + off_hkv * stride_vh
+
+    Q = Q + q_offset
+    K = K + k_offset
+    V = V + v_offset
+
+    SPARSE_Z = {{size("KV_NUM_BLKS", 0)}}
+    SPARSE_HQ = {{size("KV_NUM_BLKS", 1)}}
+
+    sparse_idx_z = off_zq % SPARSE_Z
+    sparse_idx_hq = off_hq % SPARSE_HQ
+
+    SPARSE_Q_MULTIPLE: tl.constexpr = (SPARSE_Q_BLOCK_SIZE // BLOCK_M)
+    SPARSE_KV_MULTIPLE: tl.constexpr = (SPARSE_KV_BLOCK_SIZE // BLOCK_N)
+
+    stride_kv_num_blks_h = {{stride("KV_NUM_BLKS", 1)}}
+    stride_kv_idx_h = {{stride("KV_IDX", 1)}}
+    stride_kv_idx_m = {{stride("KV_IDX", 2)}}
+
+    m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, V_HEAD_DIM_ROUNDED], dtype=tl.float32)
+
+    offs_m = q_start * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_qk = tl.arange(0, QK_HEAD_DIM_ROUNDED)
+    q = chipyard_load_2d_tile(
+        Q,
+        offs_m,
+        offs_qk,
+        stride_qm,
+        stride_qk,
+        Q_LEN,
+        QK_HEAD_DIM,
+    )
+    {%- if QK_INT_DOT %}
+    q = q.to(tl.int8)
+    {%- endif %}
+
+    sparse_hz_offset = sparse_idx_z * SPARSE_HQ + sparse_idx_hq
+    sparse_kv_num_blks_offset = sparse_hz_offset * stride_kv_num_blks_h + q_start // SPARSE_Q_MULTIPLE
+    sparse_kv_idx_offset = sparse_hz_offset * stride_kv_idx_h + (q_start // SPARSE_Q_MULTIPLE) * stride_kv_idx_m  # noqa: B950
+
+    kv_indices = KV_IDX + sparse_kv_idx_offset
+    kv_start = tl.load(kv_indices) * SPARSE_KV_BLOCK_SIZE
+    kv_num_blocks = tl.load(KV_NUM_BLKS + sparse_kv_num_blks_offset)
+    block_n_end = tl.minimum(
+        kv_num_blocks * SPARSE_KV_MULTIPLE,
+        tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1),
+    )
+    offs_n = kv_start + tl.arange(0, BLOCK_N)
+
+    acc, l_i, m_i = chipyard_forward_inner(
+        {{gen_argdefs()}},
+        q, K, V, Q_LEN, KV_LEN,
+        stride_kk, stride_kn, stride_vn, stride_vk,
+        acc, l_i, m_i,
+        off_zq, off_hq, offs_m, offs_n,
+        kv_indices, kv_num_blocks,
+        0, block_n_end,
+        MATMUL_PRECISION,
+        IS_FULL_BLOCKS=False,
+    )
+
+    if HAS_FULL_BLOCKS:
+        kv_indices = FULL_KV_IDX + sparse_kv_idx_offset
+        kv_start = tl.load(kv_indices) * SPARSE_KV_BLOCK_SIZE
+        kv_num_blocks = tl.load(FULL_KV_NUM_BLKS + sparse_kv_num_blks_offset)
+        block_n_end = tl.minimum(
+            kv_num_blocks * SPARSE_KV_MULTIPLE,
+            tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1),
+        )
+        offs_n = kv_start + tl.arange(0, BLOCK_N)
+
+        acc, l_i, m_i = chipyard_forward_inner(
+            {{gen_argdefs()}},
+            q, K, V, Q_LEN, KV_LEN,
+            stride_kk, stride_kn, stride_vn, stride_vk,
+            acc, l_i, m_i,
+            off_zq, off_hq, offs_m, offs_n,
+            kv_indices, kv_num_blocks,
+            0, block_n_end,
+            MATMUL_PRECISION,
+            IS_FULL_BLOCKS=True,
+        )
+
+    l_i = tl.where(l_i == 0.0, 1, l_i)
+
+    acc = acc / l_i[:, None]
+    idx_zq = tl.program_id(1) // HQ
+    idx_hq = tl.program_id(1) % HQ
+    idx_m = offs_m[:, None]
+    idx_d = tl.arange(0, V_HEAD_DIM_ROUNDED)[None, :]
+
+    mask = (idx_m < Q_LEN) & (idx_d < V_HEAD_DIM)
+
+    {{store_output(("idx_zq", "idx_hq", "idx_m", "idx_d"), "acc", "mask")}}
+
+    if OUTPUT_LOGSUMEXP:
+        off_hz = tl.program_id(1)
+        l_ptrs = LSE + off_hz * Q_LEN + offs_m
+        lse = m_i + tl.math.log2(l_i)
+        if IS_DIVISIBLE:
+            tl.store(l_ptrs, lse)
+        else:
+            tl.store(l_ptrs, lse, mask=offs_m < Q_LEN)
+"""
+
+chipyard_compute_forward_inner = r"""
+@triton.jit
+def chipyard_forward_inner(
+    {{gen_argdefs()}},
+    q, K, V, Q_LEN, KV_LEN,
+    stride_kk, stride_kn, stride_vn, stride_vk,
+    acc, l_i, m_i,
+    off_z, off_h, offs_m, offs_n,
+    kv_indices, kv_num_blocks,
+    block_n_start, block_n_end,
+    MATMUL_PRECISION,
+    IS_FULL_BLOCKS,
+):
+    {{gen_defines() | indent_except_first(1)}}
+
+    SPARSE_KV_MULTIPLE: tl.constexpr = (SPARSE_KV_BLOCK_SIZE // BLOCK_N)
+    RCP_LN2: tl.constexpr = 1.44269504
+
+    if PRESCALE_QK and not QK_INT_DOT:
+        q = (q * SM_SCALE * RCP_LN2).to(MATMUL_PRECISION)
+
+    for start_n in range(block_n_start, block_n_end):
+        if IS_DIVISIBLE:
+            acc, l_i, m_i = chipyard_forward_block_mn(
+                {{gen_argdefs()}},
+                q, K, V, Q_LEN, KV_LEN,
+                stride_kk, stride_kn, stride_vn, stride_vk,
+                acc, l_i, m_i,
+                off_z, off_h, offs_m, offs_n,
+                MATMUL_PRECISION, RCP_LN2,
+                IS_FULL_BLOCKS,
+            )
+        else:
+            acc, l_i, m_i = chipyard_forward_block_mn(
+                {{gen_argdefs()}},
+                q, K, V, Q_LEN, KV_LEN,
+                stride_kk, stride_kn, stride_vn, stride_vk,
+                acc, l_i, m_i,
+                off_z, off_h, offs_m, offs_n,
+                MATMUL_PRECISION, RCP_LN2,
+                IS_FULL_BLOCKS, CHECK_BLOCK_BOUNDARY=True,
+            )
+
+        offset = chipyard_get_offset_for_next_block(
+            start_n, kv_indices, kv_num_blocks,
+            SPARSE_KV_BLOCK_SIZE, SPARSE_KV_MULTIPLE, BLOCK_N, BLOCKS_ARE_CONTIGUOUS
+        )
+        offs_n = offs_n + offset
+
+    return acc, l_i, m_i
+"""
+
+chipyard_compute_forward_block_mn = r"""
+@triton.jit
+def chipyard_forward_block_mn(
+    {{gen_argdefs()}},
+    q, K, V, Q_LEN, KV_LEN,
+    stride_kk, stride_kn, stride_vn, stride_vk,
+    acc, l_i, m_i,
+    off_z, off_h, offs_m, offs_n,
+    MATMUL_PRECISION, RCP_LN2,
+    IS_FULL_BLOCKS, CHECK_BLOCK_BOUNDARY=False,
+):
+    {{gen_defines() | indent_except_first(1)}}
+
+    offs_qk = tl.arange(0, QK_HEAD_DIM_ROUNDED)
+    offs_v = tl.arange(0, V_HEAD_DIM_ROUNDED)
+    offs_m_2d = offs_m[:, None]
+    offs_n_2d = offs_n[None, :]
+
+    k = chipyard_load_2d_tile(
+        K,
+        offs_qk,
+        offs_n,
+        stride_kk,
+        stride_kn,
+        QK_HEAD_DIM,
+        KV_LEN,
+    )
+
+    {%- if QK_INT_DOT %}
+    k = k.to(tl.int8)
+    qk = tl.dot(q, k, out_dtype=tl.int32)
+    qk = qk.to(tl.float32)
+    {%- else %}
+    qk = tl.dot(q, k, input_precision=FLOAT32_PRECISION)
+    {%- endif %}
+    if not PRESCALE_QK:
+        qk *= SM_SCALE
+
+    m = get_bounded_indices(offs_m_2d, Q_LEN if CHECK_BLOCK_BOUNDARY else None)
+    n = get_bounded_indices(offs_n_2d, KV_LEN if CHECK_BLOCK_BOUNDARY else None)
+
+    {{ modification(
+        subgraph_number=0,
+        output_name="post_mod_scores",
+        score="qk",
+        b="off_z",
+        h="off_h",
+        m="m",
+        n="n",
+        out="qk"
+    ) | indent_except_first(1) }}
+
+    if CHECK_BLOCK_BOUNDARY:
+        post_mod_scores = tl.where(offs_n_2d < KV_LEN, post_mod_scores, float("-inf"))
+
+    if not IS_FULL_BLOCKS:
+        {{ modification(
+            subgraph_number=1,
+            output_name="mask_mod_output",
+            score="qk",
+            b="off_z",
+            h="off_h",
+            m="m",
+            n="n",
+        ) | indent_except_first(2) }}
+
+        if CHECK_BLOCK_BOUNDARY:
+            mask_mod_output = tl.where(offs_n_2d < KV_LEN, mask_mod_output, False)
+        post_mod_scores = tl.where(mask_mod_output, post_mod_scores, float("-inf"))
+
+    if not PRESCALE_QK:
+        post_mod_scores *= RCP_LN2
+
+    m_ij = tl.maximum(m_i, tl.max(post_mod_scores, 1))
+    if not ROWS_GUARANTEED_SAFE:
+        masked_out_rows = (m_ij == float("-inf"))
+        m_ij_masked = tl.where(masked_out_rows, 0, m_ij)
+    else:
+        m_ij_masked = m_ij
+
+    alpha = tl.math.exp2(m_i - m_ij_masked)
+    p = tl.math.exp2(post_mod_scores - m_ij_masked[:, None])
+
+    l_i = l_i * alpha + tl.sum(p, 1)
+    acc = acc * alpha[:, None]
+
+    v = chipyard_load_2d_tile(
+        V,
+        offs_n,
+        offs_v,
+        stride_vn,
+        stride_vk,
+        KV_LEN,
+        V_HEAD_DIM,
+    )
+    {%- if USE_FP32_PV_DOT %}
+    acc = tl.dot(p.to(tl.float32), v.to(tl.float32), acc, input_precision=FLOAT32_PRECISION)
+    {%- else %}
+    acc = tl.dot(p.to(MATMUL_PRECISION), v, acc, input_precision=FLOAT32_PRECISION)
+    {%- endif %}
+
+    m_i = m_ij
+
+    return acc, l_i, m_i
+"""
+
 
 flex_attention_template = TritonTemplate(
     name="flex_attention",
@@ -813,6 +1147,20 @@ flex_attention_template = TritonTemplate(
 )
 
 
+chipyard_flex_attention_template = TritonTemplate(
+    name="flex_attention_chipyard",
+    grid=flex_attention_grid,
+    # Chipyard keeps the kernel interface but uses a simpler raw tl.load/store
+    # implementation that avoids block pointers, tl.advance, and TMA.
+    source=chipyard_compute_flex_attention
+    + chipyard_compute_forward_inner
+    + chipyard_compute_next_offset_func
+    + chipyard_compute_forward_block_mn
+    + chipyard_load_2d_tile
+    + get_bounded_indices_func,
+)
+
+
 def _use_flex_decoding(query, kv_indices, kernel_options, enable_gqa):
     """Decide which kernel to use, return true if use flex decoding kernel.
     Note:
@@ -822,7 +1170,7 @@ def _use_flex_decoding(query, kv_indices, kernel_options, enable_gqa):
     """
     force_flex = kernel_options.get("FORCE_USE_FLEX_ATTENTION", False)
     short_query_length = V.graph.sizevars.evaluate_expr(
-        sympy.Lt(query.get_size()[-2], 128)
+        sympy.Lt(query.get_size()[-2], 32)
     )
     non_zero_length = V.graph.sizevars.evaluate_expr(sympy.Gt(query.get_size()[-2], 0))
     static_batch = isinstance(query.get_size()[0], (int, sympy.Integer))
@@ -925,7 +1273,10 @@ def create_indices_fake(x) -> torch.Tensor:
     return indices
 
 
-from torch._inductor.kernel.flex_decoding import create_flex_decoding_kernel
+from torch._inductor.kernel.flex_decoding import (
+    create_chipyard_flex_decoding_kernel,
+    create_flex_decoding_kernel,
+)
 
 from ..codegen.cpp_flex_attention_template import CppFlexAttentionTemplate
 
@@ -1296,8 +1647,42 @@ def set_head_dim_values(
     )
 
 
-@register_lowering(torch.ops.higher_order.flex_attention, type_promotion_kind=None)
-def flex_attention(
+_CHIPYARD_FLEX_OPTION_ALLOWLIST = {
+    "BLOCKS_ARE_CONTIGUOUS",
+    "BLOCK_M",
+    "BLOCK_N",
+    "IS_DIVISIBLE",
+    "OUTPUT_LOGSUMEXP",
+    "PRESCALE_QK",
+    "ROWS_GUARANTEED_SAFE",
+}
+
+
+def _normalize_chipyard_flex_kernel_options(
+    kernel_options: dict[str, Any],
+) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    for key, value in kernel_options.items():
+        if key.startswith("bwd_"):
+            continue
+        if key.startswith("fwd_") and key[4:] in _CHIPYARD_FLEX_OPTION_ALLOWLIST:
+            normalized[key] = value
+            continue
+        if key in _CHIPYARD_FLEX_OPTION_ALLOWLIST:
+            normalized[key] = value
+
+    normalized.setdefault("PRESCALE_QK", False)
+    normalized.setdefault("ROWS_GUARANTEED_SAFE", False)
+    normalized.setdefault("BLOCKS_ARE_CONTIGUOUS", False)
+    normalized.setdefault("OUTPUT_LOGSUMEXP", False)
+    # Chipyard backend currently accepts only IEEE dot precision and does not
+    # support the flex-attention TMA path.
+    normalized["FLOAT32_PRECISION"] = "'ieee'"
+    normalized["USE_TMA"] = False
+    return normalized
+
+
+def lower_triton_template(
     query,
     key,
     value,
@@ -1308,20 +1693,7 @@ def flex_attention(
     score_mod_other_buffers,
     mask_mod_other_buffers,
 ):
-    if query.get_device().type == "cpu" and config.cpu_backend != "triton_chipyard":
-        return lower_cpu(
-            query,
-            key,
-            value,
-            subgraph,
-            block_mask,
-            scale,
-            kernel_options,
-            score_mod_other_buffers,
-            mask_mod_other_buffers,
-        )
-
-    # below is the Triton template path for CUDA and triton_chipyard CPU
+    # Shared Triton template path for CUDA-style backends.
     # tl.dot does not support embedding size less than 16
     small_dqk = V.graph.sizevars.evaluate_expr(sympy.Lt(query.get_size()[-1], 16))
     small_dv = V.graph.sizevars.evaluate_expr(sympy.Lt(value.get_size()[-1], 16))
@@ -1625,6 +1997,345 @@ def flex_attention(
     )
 
     return (out, logsumexp)
+
+
+def lower_chipyard(
+    query,
+    key,
+    value,
+    subgraph,
+    block_mask,
+    scale,
+    kernel_options,
+    score_mod_other_buffers,
+    mask_mod_other_buffers,
+):
+    # tl.dot does not support embedding size less than 16
+    small_dqk = V.graph.sizevars.evaluate_expr(sympy.Lt(query.get_size()[-1], 16))
+    small_dv = V.graph.sizevars.evaluate_expr(sympy.Lt(value.get_size()[-1], 16))
+    if small_dqk or small_dv:
+        raise NotImplementedError(
+            f"NYI: embedding dimension of the query, key, and value must be "
+            f"at least 16 but got E={query.get_size()[-1]} and Ev={value.get_size()[-1]}"
+        )
+
+    (
+        _,  # q_length
+        _,  # kv_length
+        kv_num_blocks,
+        kv_indices,
+        full_kv_num_blocks,
+        full_kv_indices,
+        q_num_blocks,
+        q_indices,
+        full_q_num_blocks,
+        full_q_indices,
+        SPARSE_Q_BLOCK_SIZE,
+        SPARSE_KV_BLOCK_SIZE,
+        mask_graph,
+    ) = block_mask
+
+    placeholder_inps = [
+        create_placeholder(name, dtype, query.get_device())
+        for name, dtype in [
+            ("score", query.get_dtype()),
+            ("b", torch.int32),
+            ("h", torch.int32),
+            ("m", torch.int32),
+            ("n", torch.int32),
+        ]
+    ]
+    subgraph_buffer = build_subgraph_buffer(
+        placeholder_inps + list(score_mod_other_buffers), subgraph
+    )
+
+    mask_graph_placeholder_inps = [
+        create_placeholder(name, dtype, query.get_device())
+        for name, dtype in [
+            ("b", torch.int32),
+            ("h", torch.int32),
+            ("m", torch.int32),
+            ("n", torch.int32),
+        ]
+    ]
+    mask_graph_buffer = build_subgraph_buffer(
+        mask_graph_placeholder_inps + list(mask_mod_other_buffers), mask_graph
+    )
+
+    kernel_options = dict(kernel_options)
+    kernel_options = {
+        k: V.graph.sizevars.evaluate_static_shape(v)
+        if isinstance(v, sympy.Symbol)
+        else v
+        for k, v in kernel_options.items()
+    }
+    kernel_options = _normalize_chipyard_flex_kernel_options(kernel_options)
+    if kernel_options["OUTPUT_LOGSUMEXP"]:
+        raise NotImplementedError(
+            "triton_chipyard flex_attention currently supports inference only."
+        )
+
+    (
+        query,
+        key,
+        value,
+        kv_num_blocks,
+        kv_indices,
+        full_kv_num_blocks,
+        full_kv_indices,
+        q_num_blocks,
+        q_indices,
+        full_q_num_blocks,
+        full_q_indices,
+    ) = maybe_realize(
+        [
+            query,
+            key,
+            value,
+            kv_num_blocks,
+            kv_indices,
+            full_kv_num_blocks,
+            full_kv_indices,
+            q_num_blocks,
+            q_indices,
+            full_q_num_blocks,
+            full_q_indices,
+        ]
+    )
+
+    if query.get_dtype() not in [torch.float, torch.bfloat16, torch.float16]:
+        raise NotImplementedError(
+            "`torch.float`, `torch.float16`, and `torch.bfloat16` are supported "
+            "in triton_chipyard FlexAttention."
+        )
+    if (
+        _is_integer_flex_attention_dot_input(query)
+        or _is_integer_flex_attention_dot_input(key)
+        or _is_integer_flex_attention_dot_input(value)
+    ):
+        raise NotImplementedError(
+            "triton_chipyard flex_attention does not support integer tl.dot inputs yet."
+        )
+
+    score_mod_other_buffers = maybe_realize(score_mod_other_buffers)
+    mask_mod_other_buffers = maybe_realize(mask_mod_other_buffers)
+
+    enable_gqa = V.graph.sizevars.evaluate_expr(
+        sympy.Ne(query.get_size()[1], key.get_size()[1]),
+    )
+    if _use_flex_decoding(query, kv_indices, kernel_options, enable_gqa):
+        return create_chipyard_flex_decoding_kernel(
+            query,
+            key,
+            value,
+            block_mask,
+            scale,
+            kernel_options,
+            subgraph_buffer,
+            mask_graph_buffer,
+            score_mod_other_buffers,
+            mask_mod_other_buffers,
+        )
+
+    Bq, Hq, seq_len_q, qk_head_dim = query.get_size()
+    Bkv, Hkv, seq_len_kv, v_head_dim = value.get_size()
+    assert V.graph.sizevars.evaluate_expr(sympy.Eq(Bq, Bkv) | sympy.Eq(Bkv, 1)), (
+        f"Bq and Bkv must broadcastable. Got Bq={Bq} and Bkv={Bkv}"
+    )
+    assert V.graph.sizevars.evaluate_expr(sympy.Gt(seq_len_q, 0)), (
+        "Query length must be greater than 0"
+    )
+    assert V.graph.sizevars.evaluate_expr(sympy.Gt(seq_len_kv, 0)), (
+        "Key length must be greater than 0"
+    )
+
+    B = Bq
+
+    if seq_len_q % 128 != 0 or seq_len_kv % 128 != 0:
+        kernel_options.setdefault("IS_DIVISIBLE", False)
+    else:
+        kernel_options.setdefault("IS_DIVISIBLE", True)
+
+    q_strides = query.get_stride()
+    out_size = [B, Hq, seq_len_q, v_head_dim]
+    out_strides = infer_dense_strides(out_size, q_strides)
+
+    layout = FixedLayout(
+        query.get_device(),
+        query.get_dtype(),
+        [B, Hq, seq_len_q, v_head_dim],
+        stride=[sympy.sympify(s) for s in out_strides],
+    )
+    logsumexp_shape = [B, Hq, seq_len_q]
+    logsumexp = empty_strided(
+        logsumexp_shape,
+        None,
+        dtype=torch.float32,
+        device=query.get_device(),
+    )
+    kernel_options.setdefault("SM_SCALE", scale)
+
+    gqa_shared_heads = Hq // Hkv
+    kernel_options.setdefault("GQA_SHARED_HEADS", gqa_shared_heads)
+
+    has_full_blocks = full_kv_num_blocks is not None
+    kernel_options.setdefault("HAS_FULL_BLOCKS", has_full_blocks)
+    if not has_full_blocks:
+        full_kv_num_blocks, full_kv_indices = (
+            empty(0, device=query.get_device()) for _ in range(2)
+        )
+
+    set_head_dim_values(kernel_options, qk_head_dim, v_head_dim, V.graph.sizevars)
+
+    choices: list[Any] = []
+    dtype = query.get_dtype()
+    head_dim = V.graph.sizevars.evaluate_static_shape(query.get_size()[-1])
+    configs = V.choices.get_flex_attention_fwd_configs(
+        head_dim, dtype, device_type=query.get_device().type
+    )
+
+    SPARSE_KV_BLOCK_SIZE = V.graph.sizevars.evaluate_static_shape(SPARSE_KV_BLOCK_SIZE)
+    SPARSE_Q_BLOCK_SIZE = V.graph.sizevars.evaluate_static_shape(SPARSE_Q_BLOCK_SIZE)
+
+    original_kernel_options = kernel_options.copy()
+    original_kernel_options.setdefault("QK_INT_DOT", False)
+    original_kernel_options.setdefault("USE_FP32_PV_DOT", False)
+
+    for conf in configs:
+        if (
+            SPARSE_KV_BLOCK_SIZE % conf.block_n != 0
+            or SPARSE_Q_BLOCK_SIZE % conf.block_m != 0
+        ):
+            continue
+
+        cur_kernel_options = original_kernel_options.copy()
+        for k in list(cur_kernel_options.keys()):
+            if k.startswith("fwd_"):
+                v = cur_kernel_options.pop(k)
+                cur_kernel_options[k[4:]] = v
+            if k.startswith("bwd_"):
+                cur_kernel_options.pop(k)
+        cur_kernel_options.setdefault("BLOCK_M", conf.block_m)
+        cur_kernel_options.setdefault("BLOCK_N", conf.block_n)
+        cur_kernel_options.setdefault("num_stages", 1)
+        cur_kernel_options.setdefault("num_warps", 1)
+        cur_kernel_options.setdefault("SPARSE_Q_BLOCK_SIZE", SPARSE_Q_BLOCK_SIZE)
+        cur_kernel_options.setdefault("SPARSE_KV_BLOCK_SIZE", SPARSE_KV_BLOCK_SIZE)
+        cur_kernel_options["FLOAT32_PRECISION"] = "'ieee'"
+        cur_kernel_options["USE_TMA"] = False
+
+        error = chipyard_flex_attention_template.maybe_append_choice(
+            choices=choices,
+            input_nodes=[
+                query,
+                key,
+                value,
+                logsumexp,
+                kv_num_blocks,
+                kv_indices,
+                full_kv_num_blocks,
+                full_kv_indices,
+            ],
+            layout=layout,
+            subgraphs=[
+                subgraph_buffer,
+                mask_graph_buffer,
+            ],
+            mutated_inputs=[
+                logsumexp,
+            ],
+            call_sizes=query.get_size(),
+            **cur_kernel_options,
+        )
+        if error is not None and len(configs) == 1:
+            raise error
+
+    inputs_for_autotuning = (
+        [
+            query,
+            key,
+            value,
+            logsumexp,
+            kv_num_blocks,
+            kv_indices,
+            full_kv_num_blocks,
+            full_kv_indices,
+        ]
+        + list(score_mod_other_buffers)
+        + list(mask_mod_other_buffers)
+    )
+    input_gen_fns = {
+        4: create_num_blocks_fake_generator(kv_indices),
+        5: create_indices_fake,
+        6: create_num_blocks_fake_generator(full_kv_indices),
+        7: create_indices_fake,
+    }
+
+    out = autotune_select_algorithm(
+        "flex_attention",
+        choices,
+        [x for x in inputs_for_autotuning if isinstance(x, torch._inductor.ir.IRNode)],
+        layout,
+        input_gen_fns=input_gen_fns,
+    )
+
+    out.data.data.subgraph_inps = list(score_mod_other_buffers) + list(
+        mask_mod_other_buffers
+    )
+    out.data.data.subgraph_outs = get_fwd_subgraph_outputs(
+        subgraph_buffer, mask_graph_buffer
+    )
+
+    return (out,)
+
+
+@register_lowering(torch.ops.higher_order.flex_attention, type_promotion_kind=None)
+def flex_attention(
+    query,
+    key,
+    value,
+    subgraph,
+    block_mask,
+    scale,
+    kernel_options,
+    score_mod_other_buffers,
+    mask_mod_other_buffers,
+):
+    if query.get_device().type == "cpu":
+        if config.cpu_backend == "triton_chipyard":
+            return lower_chipyard(
+                query,
+                key,
+                value,
+                subgraph,
+                block_mask,
+                scale,
+                kernel_options,
+                score_mod_other_buffers,
+                mask_mod_other_buffers,
+            )
+        return lower_cpu(
+            query,
+            key,
+            value,
+            subgraph,
+            block_mask,
+            scale,
+            kernel_options,
+            score_mod_other_buffers,
+            mask_mod_other_buffers,
+        )
+    return lower_triton_template(
+        query,
+        key,
+        value,
+        subgraph,
+        block_mask,
+        scale,
+        kernel_options,
+        score_mod_other_buffers,
+        mask_mod_other_buffers,
+    )
 
 
 # ---------------------------- Backward HOP Implementation ----------------------------

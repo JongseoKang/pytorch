@@ -41,6 +41,7 @@ from typing import Any
 
 import torch
 from torch._inductor.codegen.chipyard.chipyard_input_packer import (
+    prepare_chipyard_named_inputs,
     write_chipyard_inputs_bin,
 )
 from torch._inductor.codegen.chipyard.chipyard_output_unpacker import (
@@ -193,21 +194,11 @@ def _pack_input_tensor(name: str, value: Any) -> Any:
 
 
 def _prepare_inputs(inputs: Any):
-    normalized_inputs = _normalize_inputs(inputs)
-    if isinstance(normalized_inputs, dict):
-        return {{
-            str(name): _pack_input_tensor(str(name), value)
-            for name, value in normalized_inputs.items()
-        }}
-
-    if isinstance(normalized_inputs, tuple):
-        ordered_names = _input_name_order(normalized_inputs)
-        return tuple(
-            _pack_input_tensor(name, value)
-            for name, value in zip(ordered_names, normalized_inputs)
-        )
-
-    return normalized_inputs
+    return prepare_chipyard_named_inputs(
+        MODEL_SPEC,
+        _normalize_inputs(inputs),
+        pack_input_fn=_pack_input_tensor,
+    )
 
 
 def _chipyard_env_path() -> str:

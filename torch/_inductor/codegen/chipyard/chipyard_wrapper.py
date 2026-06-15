@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import json
 import logging
 import os
 import re
+import struct
 import tempfile
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -29,6 +32,9 @@ from .chipyard_run_emitter import emit_chipyard_run_artifacts
 from ..wrapper import PythonWrapperCodegen
 
 
+CHIPYARD_MAX_TENSOR_RANK = 5
+
+
 def _chipyard_runner_codegen_enabled() -> bool:
     return os.environ.get("TORCHINDUCTOR_ENABLE_CHIPYARD_RUNNER", "") == "1"
 
@@ -48,10 +54,12 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
         self.chipyard_kernels: dict[str, dict[str, Any]] = {}
         self.chipyard_runner_blockers: list[str] = []
         self.chipyard_weights_blob_path: Optional[str] = None
+        self.chipyard_weights_manifest_path: Optional[str] = None
         self.chipyard_model_build_script_path: Optional[str] = None
         self.chipyard_model_elf_path: Optional[str] = None
         self.chipyard_run_script_path: Optional[str] = None
         self._chipyard_autotune_scope: Optional[dict[str, Any]] = None
+        self._chipyard_launch_view_overrides: dict[int, dict[int, dict[str, Any]]] = {}
         super().__init__()
 
     def _record_chipyard_step(self, kind: str, **payload: Any) -> None:
@@ -345,6 +353,104 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
         return value + alignment - remainder
 
     @staticmethod
+    def _tensor_storage_key(tensor: torch.Tensor) -> tuple[int, int]:
+        storage = tensor.untyped_storage()
+        return (int(storage.data_ptr()), int(storage.nbytes()))
+
+    @staticmethod
+    def _tensor_required_storage_bounds(tensor: torch.Tensor) -> tuple[int, int]:
+        if tensor.numel() == 0:
+            storage_offset = int(tensor.storage_offset())
+            return storage_offset, storage_offset
+
+        min_index = int(tensor.storage_offset())
+        max_index = int(tensor.storage_offset())
+        for size_value, stride_value in zip(tensor.shape, tensor.stride()):
+            size_int = int(size_value)
+            stride_int = int(stride_value)
+            if size_int <= 0:
+                return min_index, min_index
+            delta = (size_int - 1) * stride_int
+            if delta >= 0:
+                max_index += delta
+            else:
+                min_index += delta
+        return min_index, max_index
+
+    @staticmethod
+    def _chipyard_layout_offset(layout: Any) -> Any:
+        offset = getattr(layout, "offset", None)
+        if isinstance(layout, ir.NonOwningLayout):
+            view = getattr(layout, "view", None)
+            try:
+                view_layout = view.get_layout() if view is not None else None
+                view_offset = getattr(view_layout, "offset", None)
+                if view_offset is not None:
+                    offset = view_offset
+            except Exception:
+                pass
+        return offset
+
+    @staticmethod
+    def _named_or_keyed_chipyard_path(
+        filename: str,
+        *,
+        key: str,
+        extension: str,
+    ) -> str:
+        named_path = chipyard_named_path(filename)
+        if named_path is not None:
+            return named_path
+        _basename, subdir, generated_path = chipyard_get_path(key, extension)
+        os.makedirs(subdir, exist_ok=True)
+        return generated_path
+
+    @staticmethod
+    def _stream_write_zeros(
+        blob_file: Any,
+        nbytes: int,
+    ) -> None:
+        if nbytes <= 0:
+            return
+        chunk = b"\0" * min(nbytes, 1 << 20)
+        remaining = nbytes
+        while remaining > 0:
+            write_size = min(len(chunk), remaining)
+            blob_file.write(chunk[:write_size])
+            remaining -= write_size
+
+    @staticmethod
+    def _stream_write_tensor_bytes(
+        blob_file: Any,
+        base_ptr: int,
+        nbytes: int,
+        *,
+        chunk_bytes: int = 16 << 20,
+    ) -> None:
+        if nbytes <= 0:
+            return
+        remaining = nbytes
+        offset = 0
+        while remaining > 0:
+            current_chunk = min(chunk_bytes, remaining)
+            buffer_type = ctypes.c_char * current_chunk
+            buffer_view = buffer_type.from_address(base_ptr + offset)
+            blob_file.write(buffer_view)
+            offset += current_chunk
+            remaining -= current_chunk
+
+    @staticmethod
+    def _load_json_if_exists(path: Optional[str]) -> Optional[dict[str, Any]]:
+        if not isinstance(path, str) or not os.path.exists(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except Exception:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    @staticmethod
     def _cpp_scalar_type(signature_type: Optional[str]) -> str:
         if signature_type is None:
             return "int64_t"
@@ -370,6 +476,77 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
             "fp64": "double",
             "f64": "double",
         }.get(signature_type, "int64_t")
+
+    @staticmethod
+    def _chipyard_dtype_enum_name(signature_type: Optional[str]) -> str:
+        if signature_type is None:
+            return "I64"
+        normalized = signature_type[1:] if signature_type.startswith("*") else signature_type
+        return {
+            "i1": "I1",
+            "i8": "I8",
+            "i16": "I16",
+            "i32": "I32",
+            "i64": "I64",
+            "u1": "U1",
+            "u8": "U8",
+            "u16": "U16",
+            "u32": "U32",
+            "u64": "U64",
+            "fp16": "FP16",
+            "bf16": "BF16",
+            "fp32": "FP32",
+            "f32": "FP32",
+            "fp64": "FP64",
+            "f64": "FP64",
+        }.get(normalized, "I64")
+
+    @staticmethod
+    def _chipyard_scalar_bits(signature_type: Optional[str], value: Any) -> int:
+        normalized = signature_type or "i64"
+        if normalized.startswith("*"):
+            normalized = normalized[1:]
+        if normalized in {"fp32", "f32"}:
+            return int(struct.unpack("<I", struct.pack("<f", float(value)))[0])
+        if normalized in {"fp64", "f64"}:
+            return int(struct.unpack("<Q", struct.pack("<d", float(value)))[0])
+        if normalized == "fp16":
+            encoded = (
+                torch.tensor([float(value)], dtype=torch.float16)
+                .view(torch.uint16)
+                .item()
+            )
+            return int(encoded)
+        if normalized == "bf16":
+            encoded = (
+                torch.tensor([float(value)], dtype=torch.bfloat16)
+                .view(torch.uint16)
+                .item()
+            )
+            return int(encoded)
+        if normalized in {"i1", "u1"}:
+            return int(1 if bool(value) else 0)
+        bit_width = {
+            "i8": 8,
+            "u8": 8,
+            "i16": 16,
+            "u16": 16,
+            "i32": 32,
+            "u32": 32,
+            "i64": 64,
+            "u64": 64,
+        }.get(normalized, 64)
+        mask = (1 << bit_width) - 1 if bit_width < 64 else ((1 << 64) - 1)
+        return int(value) & mask
+
+    @classmethod
+    def _chipyard_scalar_bits_literal(
+        cls,
+        signature_type: Optional[str],
+        value: Any,
+    ) -> str:
+        bits = cls._chipyard_scalar_bits(signature_type, value)
+        return f"UINT64_C({bits})"
 
     @staticmethod
     def _size_hint_int(expr: Any, *, fallback: int = 0) -> int:
@@ -399,87 +576,6 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
         except Exception:
             return None
 
-    @classmethod
-    def _normalize_pool2d_pair(
-        cls,
-        value: Any,
-        *,
-        default: Optional[list[int]] = None,
-    ) -> Optional[list[int]]:
-        if value is None:
-            return list(default) if default is not None else None
-        if isinstance(value, (list, tuple)):
-            if len(value) == 0:
-                return list(default) if default is not None else None
-            if len(value) == 1:
-                normalized = cls._runtime_int_value(value[0])
-                if normalized is None:
-                    return None
-                return [normalized, normalized]
-            if len(value) == 2:
-                normalized = [cls._runtime_int_value(inner) for inner in value]
-                if any(inner is None for inner in normalized):
-                    return None
-                return [int(normalized[0]), int(normalized[1])]
-            return None
-        normalized = cls._runtime_int_value(value)
-        if normalized is None:
-            return None
-        return [normalized, normalized]
-
-    @classmethod
-    def _restore_extern_kernel_args(
-        cls, node: ir.ExternKernelAlloc
-    ) -> tuple[list[Any], dict[str, Any]]:
-        args: list[Any] = [*node.inputs, *node.constant_args]
-        kwargs = dict(getattr(node, "kwargs", {}) or {})
-        unflatten_args = getattr(node, "unflatten_args", None)
-        if callable(unflatten_args):
-            try:
-                restored_args, restored_kwargs = unflatten_args(
-                    node.inputs, node.constant_args
-                )
-            except Exception:
-                pass
-            else:
-                args = list(restored_args)
-                kwargs = dict(restored_kwargs)
-        op_overload = getattr(node, "op_overload", None)
-        if op_overload is not None:
-            args = list(node.fill_non_provided_args(args, kwargs))
-        return args, kwargs
-
-    @classmethod
-    def _normalize_avg_pool2d_fallback_args(
-        cls, node: ir.ExternKernelAlloc
-    ) -> Optional[list[Any]]:
-        raw_args, _ = cls._restore_extern_kernel_args(node)
-        if len(raw_args) == 7:
-            return raw_args
-        if len(raw_args) == 10:
-            (
-                input_arg,
-                kernel_h,
-                kernel_w,
-                stride_h,
-                stride_w,
-                padding_h,
-                padding_w,
-                ceil_mode,
-                count_include_pad,
-                divisor_override,
-            ) = raw_args
-            return [
-                input_arg,
-                [kernel_h, kernel_w],
-                [stride_h, stride_w],
-                [padding_h, padding_w],
-                ceil_mode,
-                count_include_pad,
-                divisor_override,
-            ]
-        return None
-
     @staticmethod
     def _torch_dtype_from_string(dtype_name: Any) -> Optional[torch.dtype]:
         if isinstance(dtype_name, torch.dtype):
@@ -489,216 +585,60 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
         dtype = getattr(torch, dtype_name.split(".")[-1], None)
         return dtype if isinstance(dtype, torch.dtype) else None
 
-    @staticmethod
-    def _storage_size_from_size_stride(
-        size_hint: list[int],
-        stride_hint: list[int],
-        *,
-        offset_hint: int = 0,
-    ) -> int:
-        if len(size_hint) != len(stride_hint):
-            return 0
-        if any(int(size_value) == 0 for size_value in size_hint):
-            return 0
-        max_index = int(offset_hint)
-        for size_value, stride_value in zip(size_hint, stride_hint):
-            max_index += max(int(size_value) - 1, 0) * int(stride_value)
-        return max_index + 1
-
     @classmethod
-    def _infer_avg_pool2d_output_metadata(
-        cls,
-        input_buffer_entry: dict[str, Any],
-        *,
-        kernel_size: list[int],
-        stride: list[int],
-        padding: list[int],
-        ceil_mode: bool,
-        count_include_pad: bool,
-        divisor_override: Optional[int],
-    ) -> Optional[dict[str, Any]]:
-        input_size = input_buffer_entry.get("size_hint", [])
-        input_stride = input_buffer_entry.get("stride_hint", [])
-        if (
-            not isinstance(input_size, list)
-            or not isinstance(input_stride, list)
-            or len(input_size) != 4
-            or len(input_stride) != 4
-        ):
-            return None
-        dtype = cls._torch_dtype_from_string(input_buffer_entry.get("dtype"))
+    def _torch_dtype_itemsize(cls, dtype_name: Any) -> int:
+        dtype = cls._torch_dtype_from_string(dtype_name)
         if dtype is None:
-            return None
+            return 1
+        itemsize = getattr(dtype, "itemsize", None)
+        if itemsize is not None:
+            return max(int(itemsize), 1)
         try:
-            meta_input = torch.empty_strided(
-                tuple(int(value) for value in input_size),
-                tuple(int(value) for value in input_stride),
-                dtype=dtype,
-                device="meta",
-            )
-            meta_output = torch.ops.aten.avg_pool2d.default(
-                meta_input,
-                tuple(int(value) for value in kernel_size),
-                tuple(int(value) for value in stride),
-                tuple(int(value) for value in padding),
-                bool(ceil_mode),
-                bool(count_include_pad),
-                divisor_override,
-            )
+            return max(int(torch.empty((), dtype=dtype).element_size()), 1)
         except Exception:
-            return None
-        output_size = [int(value) for value in meta_output.size()]
-        output_stride = [int(value) for value in meta_output.stride()]
-        offset_hint = 0
-        storage_size = cls._storage_size_from_size_stride(
-            output_size,
-            output_stride,
-            offset_hint=offset_hint,
-        )
-        nbytes = storage_size * int(meta_output.element_size())
-        return {
-            "dtype": str(meta_output.dtype),
-            "size": [str(value) for value in output_size],
-            "size_hint": output_size,
-            "stride": [str(value) for value in output_stride],
-            "stride_hint": output_stride,
-            "layout_offset_expr": str(offset_hint),
-            "layout_offset_hint": offset_hint,
-            "storage_size_expr": str(storage_size),
-            "nbytes_expr": str(nbytes),
-            "nbytes_hint": nbytes,
-        }
+            return 1
 
-    @staticmethod
-    def _buffer_entry_matches_tensor_metadata(
-        buffer_entry: Optional[dict[str, Any]],
-        expected_entry: dict[str, Any],
-    ) -> bool:
-        if not isinstance(buffer_entry, dict):
-            return False
+    def _lookup_chipyard_buffer_value(self, name: str) -> Optional[Any]:
         return (
-            buffer_entry.get("dtype") == expected_entry.get("dtype")
-            and buffer_entry.get("size_hint") == expected_entry.get("size_hint")
-            and buffer_entry.get("stride_hint") == expected_entry.get("stride_hint")
-            and int(buffer_entry.get("layout_offset_hint", 0))
-            == int(expected_entry.get("layout_offset_hint", 0))
+            V.graph.try_get_buffer(name)
+            or V.graph.graph_inputs.get(name)
+            or V.graph.constants.get(name)
         )
 
-    def _find_followup_avg_pool2d_alias_candidate(
+    def _record_chipyard_buffer_alias(
         self,
+        alias_name: Any,
+        source_name: Any,
         *,
-        output_name: str,
-        expected_entry: dict[str, Any],
-        step_index: int,
-    ) -> Optional[str]:
-        for later_step in self.chipyard_plan:
-            later_index = int(later_step.get("index", -1))
-            if later_index <= step_index:
-                continue
-            call_args = later_step.get("call_args", [])
-            if not isinstance(call_args, list):
-                continue
-            step_matches: list[str] = []
-            for arg in call_args:
-                if not isinstance(arg, dict) or arg.get("kind") != "buffer":
-                    continue
-                candidate_name = str(arg.get("name", ""))
-                if not candidate_name or candidate_name == output_name:
-                    continue
-                if self._resolve_chipyard_alias_name(candidate_name) != candidate_name:
-                    continue
-                candidate_entry = self.chipyard_buffers.get(candidate_name)
-                if not self._buffer_entry_matches_tensor_metadata(
-                    candidate_entry,
-                    expected_entry,
-                ):
-                    continue
-                origins = set(
-                    candidate_entry.get("origins", [])
-                    if isinstance(candidate_entry, dict)
-                    else []
-                )
-                if "allocation" in origins or "extern_output" in origins:
-                    continue
-                step_matches.append(candidate_name)
-            if len(step_matches) == 1:
-                return step_matches[0]
-            if len(step_matches) > 1:
-                return None
-        return None
+        origin: str,
+    ) -> None:
+        alias = str(alias_name)
+        source = str(source_name)
+        if not alias or not source or alias == source:
+            return
 
-    def _finalize_avg_pool2d_buffer_metadata(self) -> None:
-        for step in self.chipyard_plan:
-            if step.get("kind") != "avg_pool2d":
-                continue
-            step_index = int(step.get("index", -1))
-            step_args = step.get("call_args", [])
-            if (
-                not isinstance(step_args, list)
-                or len(step_args) != 1
-                or not isinstance(step_args[0], dict)
-            ):
-                continue
-            input_arg = step_args[0]
-            input_name = str(input_arg.get("name", ""))
-            input_source_name = self._resolve_chipyard_alias_name(
-                input_arg.get("alias_of", input_name)
-            )
-            input_buffer_entry = self.chipyard_buffers.get(input_name) or self.chipyard_buffers.get(
-                input_source_name
-            )
-            if not isinstance(input_buffer_entry, dict):
-                continue
-            kernel_size = step.get("kernel_size", [1, 1])
-            stride = step.get("stride", [1, 1])
-            padding = step.get("padding", [0, 0])
-            if (
-                not isinstance(kernel_size, list)
-                or not isinstance(stride, list)
-                or not isinstance(padding, list)
-                or len(kernel_size) != 2
-                or len(stride) != 2
-                or len(padding) != 2
-            ):
-                continue
-            inferred_output_entry = self._infer_avg_pool2d_output_metadata(
-                input_buffer_entry,
-                kernel_size=[int(value) for value in kernel_size],
-                stride=[int(value) for value in stride],
-                padding=[int(value) for value in padding],
-                ceil_mode=bool(step.get("ceil_mode", False)),
-                count_include_pad=bool(step.get("count_include_pad", True)),
-                divisor_override=step.get("divisor_override"),
-            )
-            if inferred_output_entry is None:
-                continue
-            output_name = str(step.get("output_name", ""))
-            if not output_name:
-                continue
-            output_entry = self.chipyard_buffers.setdefault(output_name, {"name": output_name})
-            output_entry.setdefault("origins", [])
-            if "extern_output" not in output_entry["origins"]:
-                output_entry["origins"].append("extern_output")
-            output_entry.setdefault("role", "intermediate")
-            output_entry.setdefault("is_output", False)
-            for key, value in inferred_output_entry.items():
-                current = output_entry.get(key)
-                if (
-                    current is None
-                    or current == ""
-                    or current == []
-                    or (key.endswith("_hint") and current == 0)
-                ):
-                    output_entry[key] = value
-            if output_entry.get("alias_of"):
-                continue
-            alias_candidate = self._find_followup_avg_pool2d_alias_candidate(
-                output_name=output_name,
-                expected_entry=inferred_output_entry,
-                step_index=step_index,
-            )
-            if alias_candidate:
-                output_entry["alias_of"] = alias_candidate
+        source_root = self._resolve_chipyard_alias_name(source)
+        if source_root == alias:
+            return
+
+        source_buffer = self._lookup_chipyard_buffer_value(source)
+        if source_buffer is not None and source not in self.chipyard_buffers:
+            self._record_buffer_metadata(source_buffer, origin=origin)
+
+        entry = self.chipyard_buffers.setdefault(alias, {"name": alias})
+        entry.setdefault("origins", [])
+        if origin not in entry["origins"]:
+            entry["origins"].append(origin)
+        entry["alias_of"] = source
+
+    def make_buffer_reuse(self, old: Any, new: Any, delete_old: bool) -> str:
+        old_name = self._safe_get_name(old)
+        new_name = self._safe_get_name(new)
+        if old_name is not None and new_name is not None:
+            self._record_buffer_metadata(old, origin="reuse_source")
+            self._record_buffer_metadata(new, origin="reuse")
+            self._record_chipyard_buffer_alias(new_name, old_name, origin="reuse")
+        return super().make_buffer_reuse(old, new, delete_old)
 
     @classmethod
     def _shape_hints(cls, values: Any) -> list[int]:
@@ -712,11 +652,115 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
         if config_obj is None:
             return {}
         try:
-            from ..runtime.triton_heuristics import config_to_dict
+            from ...runtime.triton_heuristics import config_to_dict
 
             return ChipyardWrapperCodegen._json_safe(config_to_dict(config_obj))
         except Exception:
             return {"repr": repr(config_obj)}
+
+    @classmethod
+    def _chipyard_config_log_entries(cls, config_dict: Any) -> list[tuple[str, str]]:
+        if not isinstance(config_dict, dict):
+            return []
+        entries: list[tuple[str, str]] = []
+        for key, value in sorted(config_dict.items(), key=lambda item: str(item[0])):
+            safe_value = cls._json_safe(value)
+            if isinstance(safe_value, (dict, list)):
+                value_text = json.dumps(
+                    safe_value,
+                    ensure_ascii=True,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            else:
+                value_text = str(safe_value)
+            entries.append((str(key), value_text))
+        return entries
+
+    @staticmethod
+    def _chipyard_normalized_kernel_name(kernel_name: Any) -> str:
+        return re.sub(r"_\d+$", "", str(kernel_name))
+
+    @classmethod
+    def _chipyard_description_config_entries(
+        cls, description: Any
+    ) -> list[tuple[str, str]]:
+        if not isinstance(description, str) or not description:
+            return []
+
+        parts: list[str] = []
+        current: list[str] = []
+        quote_char: Optional[str] = None
+        bracket_depth = 0
+        escaped = False
+        for char in description:
+            if escaped:
+                current.append(char)
+                escaped = False
+                continue
+            if char == "\\":
+                current.append(char)
+                escaped = True
+                continue
+            if quote_char is not None:
+                current.append(char)
+                if char == quote_char:
+                    quote_char = None
+                continue
+            if char in ("'", '"'):
+                current.append(char)
+                quote_char = char
+                continue
+            if char in "([{":
+                bracket_depth += 1
+                current.append(char)
+                continue
+            if char in ")]}" and bracket_depth > 0:
+                bracket_depth -= 1
+                current.append(char)
+                continue
+            if char == "," and bracket_depth == 0:
+                parts.append("".join(current).strip())
+                current = []
+                continue
+            current.append(char)
+        if current:
+            parts.append("".join(current).strip())
+
+        entries: list[tuple[str, str]] = []
+        for part in parts:
+            if "=" not in part:
+                continue
+            key, value = part.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if key:
+                entries.append((key, value))
+        return entries
+
+    @classmethod
+    def _chipyard_choice_config_log_entries(
+        cls, choice: dict[str, Any]
+    ) -> list[tuple[str, str]]:
+        entries_by_key: dict[str, str] = {}
+
+        def add_entries(entries: list[tuple[str, str]]) -> None:
+            for key, value in entries:
+                key_text = str(key)
+                if key_text and key_text not in entries_by_key:
+                    entries_by_key[key_text] = str(value)
+
+        selected_launch = choice.get("selected_launch")
+        if isinstance(selected_launch, dict):
+            add_entries(
+                cls._chipyard_config_log_entries(
+                    selected_launch.get("config_dict", {})
+                )
+            )
+        add_entries(cls._chipyard_config_log_entries(choice.get("config_dict", {})))
+        add_entries(cls._chipyard_description_config_entries(choice.get("description")))
+        add_entries(cls._chipyard_config_log_entries(choice.get("log_info", {})))
+        return sorted(entries_by_key.items(), key=lambda item: item[0])
 
     def _record_buffer_metadata(self, buffer: Any, *, origin: str) -> Optional[str]:
         if not self._has_tensor_output(buffer):
@@ -771,7 +815,7 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
         if hasattr(buffer, "get_layout"):
             try:
                 layout = buffer.get_layout()
-                offset = getattr(layout, "offset", None)
+                offset = self._chipyard_layout_offset(layout)
                 if offset is not None:
                     entry["layout_offset_expr"] = str(offset)
                     entry["layout_offset_hint"] = self._size_hint_int(offset)
@@ -780,16 +824,9 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                     if hasattr(alias_source, "get_name"):
                         alias_of = str(alias_source.get_name())
                         if alias_of and alias_of != name:
-                            entry["alias_of"] = alias_of
-                            alias_buffer = (
-                                V.graph.try_get_buffer(alias_of)
-                                or V.graph.graph_inputs.get(alias_of)
-                                or V.graph.constants.get(alias_of)
+                            self._record_chipyard_buffer_alias(
+                                name, alias_of, origin=origin
                             )
-                            if alias_buffer is None and hasattr(alias_source, "get_name"):
-                                alias_buffer = alias_source
-                            if alias_buffer is not None and alias_of not in self.chipyard_buffers:
-                                self._record_buffer_metadata(alias_buffer, origin=origin)
             except Exception:
                 pass
 
@@ -814,16 +851,72 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
             if alias_names:
                 alias_of = alias_names[0]
                 if alias_of and alias_of != name:
-                    entry["alias_of"] = alias_of
-                    alias_buffer = (
-                        V.graph.try_get_buffer(alias_of)
-                        or V.graph.graph_inputs.get(alias_of)
-                        or V.graph.constants.get(alias_of)
-                    )
-                    if alias_buffer is not None and alias_of not in self.chipyard_buffers:
-                        self._record_buffer_metadata(alias_buffer, origin=origin)
+                    self._record_chipyard_buffer_alias(name, alias_of, origin=origin)
 
         return name
+
+    def _extract_chipyard_launch_view_override(
+        self,
+        value: Any,
+    ) -> Optional[dict[str, Any]]:
+        if value is None or isinstance(value, (bool, int, float, str, sympy.Basic)):
+            return None
+        if not self._has_tensor_output(value):
+            return None
+        try:
+            size = value.get_size()
+            stride = value.get_stride()
+        except Exception:
+            return None
+        size_hint = self._shape_hints(size)
+        stride_hint = self._shape_hints(stride)
+        if (
+            len(size_hint) != len(stride_hint)
+            or len(size_hint) > CHIPYARD_MAX_TENSOR_RANK
+        ):
+            return None
+
+        offset = 0
+        try:
+            layout = value.get_layout()
+            offset = self._chipyard_layout_offset(layout)
+        except Exception:
+            pass
+        try:
+            dtype = value.get_dtype()
+        except Exception:
+            dtype = getattr(value, "dtype", None)
+
+        override: dict[str, Any] = {
+            "type": type(value).__name__,
+            "size": self._serialize_shape(size),
+            "size_hint": size_hint,
+            "stride": self._serialize_shape(stride),
+            "stride_hint": stride_hint,
+            "offset": str(offset),
+            "offset_hint": self._size_hint_int(offset),
+        }
+        view_name = self._safe_get_name(value)
+        if view_name is not None:
+            override["name"] = view_name
+        if dtype is not None:
+            override["dtype"] = str(dtype)
+        return override
+
+    def _record_chipyard_launch_view_overrides(
+        self,
+        step_index: int,
+        raw_args: Any,
+    ) -> None:
+        if not isinstance(raw_args, (list, tuple)):
+            return
+        overrides: dict[int, dict[str, Any]] = {}
+        for arg_index, raw_arg in enumerate(raw_args):
+            override = self._extract_chipyard_launch_view_override(raw_arg)
+            if override is not None:
+                overrides[arg_index] = override
+        if overrides:
+            self._chipyard_launch_view_overrides[step_index] = overrides
 
     def _serialize_runtime_value(self, value: Any, *, origin: str) -> dict[str, Any]:
         if isinstance(value, (bool, int, float)):
@@ -903,16 +996,12 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                     alias_candidates.append(str(V.kernel.inplace_update_buffers[arg]))
                 for alias_of in alias_candidates:
                     if alias_of and alias_of != arg:
-                        alias_buffer = (
-                            V.graph.try_get_buffer(alias_of)
-                            or V.graph.graph_inputs.get(alias_of)
-                            or V.graph.constants.get(alias_of)
-                        )
+                        alias_buffer = self._lookup_chipyard_buffer_value(alias_of)
                         if alias_buffer is not None:
                             self._record_buffer_metadata(alias_buffer, origin="launch")
-                        self.chipyard_buffers.setdefault(arg, {"name": arg})[
-                            "alias_of"
-                        ] = alias_of
+                        self._record_chipyard_buffer_alias(
+                            arg, alias_of, origin="launch"
+                        )
                         serialized["alias_of"] = alias_of
                         break
                 return serialized
@@ -945,57 +1034,9 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
 
         op_overload = getattr(node, "op_overload", None)
         if op_overload is torch.ops.aten.avg_pool2d.default:
-            raw_args = self._normalize_avg_pool2d_fallback_args(node)
-            if raw_args is None:
-                restored_args, _ = self._restore_extern_kernel_args(node)
-                self._block_chipyard_runner(
-                    "avg_pool2d fallback expected either 7 structured args or 10 "
-                    f"flattened args but saw {len(restored_args)}"
-                )
-                return
-            (
-                input_arg,
-                kernel_size,
-                stride,
-                padding,
-                ceil_mode,
-                count_include_pad,
-                divisor_override,
-            ) = raw_args
-            normalized_kernel = self._normalize_pool2d_pair(kernel_size)
-            normalized_stride = self._normalize_pool2d_pair(
-                stride, default=normalized_kernel
-            )
-            normalized_padding = self._normalize_pool2d_pair(
-                padding, default=[0, 0]
-            )
-            normalized_divisor = self._runtime_int_value(divisor_override)
-            if (
-                normalized_kernel is None
-                or normalized_stride is None
-                or normalized_padding is None
-                or not isinstance(ceil_mode, bool)
-                or not isinstance(count_include_pad, bool)
-                or (divisor_override is not None and normalized_divisor is None)
-            ):
-                self._block_chipyard_runner(
-                    "avg_pool2d fallback has non-static arguments that the Chipyard runner "
-                    "cannot lower safely"
-                )
-                return
-            self._record_chipyard_step(
-                "avg_pool2d",
-                kernel_name=kernel_name,
-                call_args=[
-                    self._serialize_runtime_value(input_arg, origin="extern_input")
-                ],
-                output_name=output_name,
-                kernel_size=normalized_kernel,
-                stride=normalized_stride,
-                padding=normalized_padding,
-                ceil_mode=ceil_mode,
-                count_include_pad=count_include_pad,
-                divisor_override=normalized_divisor,
+            self._block_chipyard_runner(
+                "avg_pool2d extern fallback is disabled for Chipyard runner; "
+                "expected avg_pool2d to lower to a Triton launch kernel"
             )
             return
 
@@ -1050,6 +1091,134 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
             if value is not None:
                 summary[key] = str(value)
         return summary
+
+    @staticmethod
+    def _extract_kernel_path_from_metadata(metadata: Any) -> Optional[str]:
+        if metadata is None:
+            return None
+        for raw_line in str(metadata).splitlines():
+            line = raw_line.strip()
+            if not line.startswith("#"):
+                continue
+            _, _, suffix = line.partition(":")
+            if line.lower().startswith("# kernel path:"):
+                path = suffix.strip()
+                if path:
+                    return path
+        return None
+
+    def _record_chipyard_kernel_definition(
+        self,
+        kernel_name: str,
+        kernel_body: str,
+        metadata: Optional[str] = None,
+        cpp_definition: Optional[str] = None,
+    ) -> None:
+        entry = self.chipyard_kernels.setdefault(kernel_name, {"kernel_name": kernel_name})
+        entry["kernel_name"] = kernel_name
+        if metadata:
+            entry["metadata"] = metadata
+            kernel_path = self._extract_kernel_path_from_metadata(metadata)
+            if kernel_path:
+                entry["kernel_path"] = kernel_path
+                entry["module_cache_key"] = Path(kernel_path).stem
+        if cpp_definition is not None:
+            entry["cpp_definition"] = cpp_definition
+        if kernel_body:
+            entry.setdefault("kernel_body", kernel_body)
+
+    def _record_chipyard_launch_step(
+        self,
+        kernel_name: str,
+        call_args: Any,
+        *,
+        triton_meta: Optional[dict[str, Any]] = None,
+        original_fxnode_name: Optional[str] = None,
+        raw_keys: Any = None,
+        raw_args: Any = None,
+    ) -> None:
+        step_index = len(self.chipyard_plan)
+        serialized_args = [self._serialize_launch_arg(arg) for arg in call_args]
+        step: dict[str, Any] = {
+            "kernel_name": kernel_name,
+            "call_args": serialized_args,
+        }
+        if original_fxnode_name:
+            step["original_fxnode_name"] = str(original_fxnode_name)
+        summarized_meta = self._summarize_triton_meta(triton_meta)
+        if summarized_meta:
+            step["triton_meta"] = summarized_meta
+        _ = raw_keys
+        self._record_chipyard_launch_view_overrides(step_index, raw_args)
+        self._record_chipyard_step("launch", **step)
+
+    def _define_kernel_helper(
+        self,
+        kernel_name: str,
+        kernel_body: str,
+        metadata: Optional[str] = None,
+        gpu: bool = True,
+        cpp_definition: Optional[str] = None,
+    ):
+        self._record_chipyard_kernel_definition(
+            kernel_name,
+            kernel_body,
+            metadata=metadata,
+            cpp_definition=cpp_definition,
+        )
+        return super()._define_kernel_helper(
+            kernel_name,
+            kernel_body,
+            metadata=metadata,
+            gpu=gpu,
+            cpp_definition=cpp_definition,
+        )
+
+    def _generate_kernel_call_helper(
+        self,
+        kernel_name: str,
+        call_args,
+        *,
+        device=None,
+        triton=True,
+        arg_types=None,
+        raw_keys=None,
+        raw_args=None,
+        triton_meta=None,
+        graph_name="",
+        original_fxnode_name=None,
+    ):
+        device = device or V.graph.get_current_device_or_throw()
+        if device.type == "cpu" and triton:
+            self._record_chipyard_launch_step(
+                kernel_name,
+                call_args,
+                triton_meta=triton_meta,
+                original_fxnode_name=original_fxnode_name,
+                raw_keys=raw_keys,
+                raw_args=raw_args,
+            )
+        elif device.type == "cpu" and not triton:
+            self._block_chipyard_runner(
+                f"unsupported non-triton cpu kernel launch for Chipyard runner: {kernel_name}"
+            )
+        return super()._generate_kernel_call_helper(
+            kernel_name,
+            call_args,
+            device=device,
+            triton=triton,
+            arg_types=arg_types,
+            raw_keys=raw_keys,
+            raw_args=raw_args,
+            triton_meta=triton_meta,
+            graph_name=graph_name,
+            original_fxnode_name=original_fxnode_name,
+        )
+
+    def _generate_extern_kernel_alloc_helper(self, extern_kernel, args):
+        if isinstance(extern_kernel, ir.ExternKernelAlloc):
+            self._record_extern_kernel_alloc_step(extern_kernel)
+        return super()._generate_extern_kernel_alloc_helper(extern_kernel, args)
 
     def _extract_metadata_group(self, obj: Any) -> Optional[dict[str, str]]:
         metadata_group = getattr(obj, "metadata_group", None)
@@ -1106,6 +1275,14 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                     selected_result = compile_result
                     break
         elif len(compile_results) == 1:
+            selected_result = compile_results[0]
+            selected_config = getattr(selected_result, "config", None)
+            selected_config_dict = self._config_to_dict(selected_config)
+        elif compile_results:
+            # Pointwise-style CPU kernels can keep multiple compile results without a
+            # single selected launcher. The generated build script already links the
+            # first compiled variant in this case, so use that same variant as the
+            # fallback source of grid metadata for runner generation.
             selected_result = compile_results[0]
             selected_config = getattr(selected_result, "config", None)
             selected_config_dict = self._config_to_dict(selected_config)
@@ -1236,7 +1413,14 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 if not isinstance(raw_choice, dict):
                     continue
                 choice_entry = dict(raw_choice)
-                choice_entry["candidate_index"] = choice_index
+                raw_candidate_index = choice_entry.get("candidate_index")
+                candidate_index = (
+                    int(raw_candidate_index)
+                    if isinstance(raw_candidate_index, int)
+                    and not isinstance(raw_candidate_index, bool)
+                    else choice_index
+                )
+                choice_entry["candidate_index"] = candidate_index
                 raw_kernel_name = str(choice_entry.get("kernel_name", ""))
                 kernel_name = raw_kernel_name
                 module_path = choice_entry.get("module_path")
@@ -1290,7 +1474,7 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                         choice_triton_meta.get("signature_names"),
                     )
                 if kernel_name and kernel_name == default_kernel_name:
-                    default_choice_index = choice_index
+                    default_choice_index = candidate_index
                 finalized_choices.append(choice_entry)
             site_entry["choices"] = finalized_choices
             site_entry["default_choice_index"] = default_choice_index
@@ -1301,8 +1485,2989 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
     def _cpp_comment(text: Any) -> str:
         return str(text).replace("/*", "/ *").replace("*/", "* /")
 
-    def _emit_chipyard_weights_blob(self) -> list[dict[str, Any]]:
+    @staticmethod
+    def _cpp_string_literal(text: Any) -> str:
+        return json.dumps(str(text), ensure_ascii=True)
+
+    @staticmethod
+    def _signature_type_from_runtime_value(value: Any) -> str:
+        if isinstance(value, bool):
+            return "i1"
+        if isinstance(value, int):
+            return "i64"
+        if isinstance(value, float):
+            return "fp32"
+        return "i64"
+
+    @staticmethod
+    def _signature_type_from_torch_dtype_name(dtype_name: Any) -> str:
+        normalized = str(dtype_name).split(".")[-1]
+        return {
+            "bool": "i1",
+            "int8": "i8",
+            "int16": "i16",
+            "int32": "i32",
+            "int64": "i64",
+            "uint8": "u8",
+            "float16": "fp16",
+            "bfloat16": "bf16",
+            "float32": "fp32",
+            "float64": "fp64",
+        }.get(normalized, "i64")
+
+    @classmethod
+    def _runtime_signature_items(
+        cls,
+        signature: Any,
+        signature_names: Any,
+    ) -> list[tuple[str, str]]:
+        if not isinstance(signature, dict):
+            return []
+        ordered_names: list[str] = []
+        if isinstance(signature_names, (list, tuple)):
+            ordered_names.extend(str(name) for name in signature_names)
+        else:
+            ordered_names.extend(str(name) for name in signature.keys())
+        seen: set[str] = set()
+        items: list[tuple[str, str]] = []
+        for raw_name in [*ordered_names, *map(str, signature.keys())]:
+            name = str(raw_name)
+            if name in seen or name not in signature:
+                continue
+            seen.add(name)
+            signature_type = str(signature[name])
+            if signature_type == "constexpr":
+                continue
+            items.append((name, signature_type))
+        return items
+
+    @classmethod
+    def _kernel_decl_from_signature(
+        cls, signature_items: list[tuple[str, str]]
+    ) -> str:
+        decl_items: list[str] = []
+        for arg_index, (_arg_name, signature_type) in enumerate(signature_items):
+            if signature_type.startswith("*"):
+                decl_items.extend(
+                    [
+                        f"int64_t arg{arg_index}_rank",
+                        f"void* arg{arg_index}_descriptor",
+                    ]
+                )
+            else:
+                decl_items.append(
+                    f"{cls._cpp_scalar_type(signature_type)} arg{arg_index}"
+                )
+        decl_items.extend(
+            [
+                "int32_t gridX",
+                "int32_t gridY",
+                "int32_t gridZ",
+                "int32_t pidX",
+                "int32_t pidY",
+                "int32_t pidZ",
+            ]
+        )
+        return ", ".join(decl_items)
+
+    @staticmethod
+    def _extra_launcher_args(kernel_info: Any) -> list[str]:
+        if not isinstance(kernel_info, dict):
+            return []
+        selected_launch = kernel_info.get("selected_launch")
+        if not isinstance(selected_launch, dict):
+            return []
+        inductor_meta = selected_launch.get("inductor_meta")
+        if not isinstance(inductor_meta, dict):
+            return []
+        raw_args = inductor_meta.get("extra_launcher_args")
+        if not isinstance(raw_args, (list, tuple)):
+            return []
+        return [str(name) for name in raw_args]
+
+    @staticmethod
+    def _kernel_grid_expr(kernel_info: Any) -> Optional[Any]:
+        if not isinstance(kernel_info, dict):
+            return None
+        selected_launch = kernel_info.get("selected_launch")
+        if not isinstance(selected_launch, dict):
+            return None
+        inductor_meta = selected_launch.get("inductor_meta")
+        if not isinstance(inductor_meta, dict):
+            return None
+        cfg = selected_launch.get("config_dict", {})
+        if not isinstance(cfg, dict):
+            cfg = {}
+        try:
+            from ...runtime.triton_heuristics import GridExpr
+
+            return GridExpr.from_meta(inductor_meta, cfg, mode="cpp")
+        except Exception:
+            return None
+
+    @classmethod
+    def _concrete_grid_args(cls, kernel_info: Any) -> Optional[tuple[int, int, int]]:
+        grid_expr = cls._kernel_grid_expr(kernel_info)
+        if grid_expr is None:
+            return None
+        if getattr(grid_expr, "prefix", None):
+            return None
+        grid_values = (
+            cls._runtime_int_value(getattr(grid_expr, "x_grid", None)),
+            cls._runtime_int_value(getattr(grid_expr, "y_grid", None)),
+            cls._runtime_int_value(getattr(grid_expr, "z_grid", None)),
+        )
+        if any(value is None for value in grid_values):
+            return None
+        return int(grid_values[0]), int(grid_values[1]), int(grid_values[2])
+
+    @classmethod
+    def _fixed_grid_extra_args(
+        cls, kernel_info: Any
+    ) -> Optional[tuple[int, int, int]]:
+        if not isinstance(kernel_info, dict):
+            return None
+        selected_launch = kernel_info.get("selected_launch")
+        if not isinstance(selected_launch, dict):
+            return None
+        inductor_meta = selected_launch.get("inductor_meta")
+        if not isinstance(inductor_meta, dict):
+            return None
+        if str(inductor_meta.get("grid_type", "")) != "FixedGrid":
+            return None
+        raw_extra_args = kernel_info.get("extra_args")
+        if not isinstance(raw_extra_args, (list, tuple)) or len(raw_extra_args) != 3:
+            return None
+        grid_values = tuple(
+            cls._runtime_int_value(raw_extra_args[index]) for index in range(3)
+        )
+        if any(value is None for value in grid_values):
+            return None
+        return int(grid_values[0]), int(grid_values[1]), int(grid_values[2])
+
+    @staticmethod
+    def _materialize_grid_placeholders(
+        grid_expr: Any,
+        arg_index_by_name: dict[str, int],
+        num_step_args: int,
+    ) -> Optional[Any]:
+        if grid_expr is None:
+            return None
+
+        def replace_names(expr: Any) -> Any:
+            if isinstance(expr, int):
+                return expr
+            text = str(expr)
+            for name, arg_index in sorted(
+                arg_index_by_name.items(), key=lambda item: len(item[0]), reverse=True
+            ):
+                replacement = name if name.isidentifier() else f"arg{arg_index}"
+                text = re.sub(
+                    rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])",
+                    replacement,
+                    text,
+                )
+            return text
+
+        return SimpleNamespace(
+            prefix=[replace_names(line) for line in getattr(grid_expr, "prefix", [])],
+            x_grid=replace_names(getattr(grid_expr, "x_grid", 1)),
+            y_grid=replace_names(getattr(grid_expr, "y_grid", 1)),
+            z_grid=replace_names(getattr(grid_expr, "z_grid", 1)),
+        )
+
+    @staticmethod
+    def _chipyard_source_kind_literal(source_kind: str) -> str:
+        return {
+            "buffer": "ChipyardValueSourceKind::Buffer",
+            "input": "ChipyardValueSourceKind::InputBlob",
+            "weight": "ChipyardValueSourceKind::WeightBlob",
+            "immediate": "ChipyardValueSourceKind::ImmediateScalar",
+        }.get(source_kind, "ChipyardValueSourceKind::None")
+
+    def _resolve_chipyard_value_source(
+        self,
+        serialized_arg: Any,
+        *,
+        buffer_index_map: dict[str, int],
+        input_index_map: dict[str, int],
+        weight_index_map: dict[str, int],
+    ) -> Optional[dict[str, Any]]:
+        if not isinstance(serialized_arg, dict):
+            return None
+        kind = str(serialized_arg.get("kind", ""))
+        name = str(serialized_arg.get("name", ""))
+        if kind == "constant":
+            weight_index = weight_index_map.get(name)
+            buffer_entry = self.chipyard_buffers.get(name)
+            if weight_index is None or not isinstance(buffer_entry, dict):
+                return None
+            return {
+                "source_kind": "weight",
+                "source_index": weight_index,
+                "buffer_entry": buffer_entry,
+                "view_buffer_entry": buffer_entry,
+                "source_buffer_entry": buffer_entry,
+                "source_name": name,
+                "view_name": name,
+            }
+        if kind == "graph_input":
+            input_index = input_index_map.get(name)
+            buffer_entry = self.chipyard_buffers.get(name)
+            if input_index is None or not isinstance(buffer_entry, dict):
+                return None
+            return {
+                "source_kind": "input",
+                "source_index": input_index,
+                "buffer_entry": buffer_entry,
+                "view_buffer_entry": buffer_entry,
+                "source_buffer_entry": buffer_entry,
+                "source_name": name,
+                "view_name": name,
+            }
+        if kind != "buffer":
+            return None
+
+        buffer_entry = self.chipyard_buffers.get(name)
+        if not isinstance(buffer_entry, dict):
+            return None
+        source_name = self._resolve_chipyard_alias_name(
+            serialized_arg.get("alias_of", buffer_entry.get("alias_of", name))
+        )
+        source_buffer_entry = self.chipyard_buffers.get(source_name) or buffer_entry
+        if not isinstance(source_buffer_entry, dict):
+            return None
+        source_role = str(source_buffer_entry.get("role", "intermediate"))
+        if source_role == "constant":
+            source_index = weight_index_map.get(source_name)
+            source_kind = "weight"
+        elif source_role == "graph_input":
+            source_index = input_index_map.get(source_name)
+            source_kind = "input"
+        else:
+            source_index = buffer_index_map.get(source_name)
+            source_kind = "buffer"
+        if source_index is None:
+            return None
+        return {
+            "source_kind": source_kind,
+            "source_index": source_index,
+            "buffer_entry": buffer_entry,
+            "view_buffer_entry": buffer_entry,
+            "source_buffer_entry": source_buffer_entry,
+            "source_name": source_name,
+            "view_name": name,
+        }
+
+    def _build_chipyard_scalar_arg_plan(
+        self,
+        serialized_arg: Any,
+        signature_type: Optional[str],
+        *,
+        buffer_index_map: dict[str, int],
+        input_index_map: dict[str, int],
+        weight_index_map: dict[str, int],
+    ) -> Optional[dict[str, Any]]:
+        if not isinstance(serialized_arg, dict):
+            return None
+        kind = str(serialized_arg.get("kind", ""))
+        normalized_type = signature_type
+        if kind == "scalar":
+            if normalized_type is None:
+                normalized_type = self._signature_type_from_runtime_value(
+                    serialized_arg.get("value")
+                )
+            return {
+                "source_kind": "immediate",
+                "source_index": -1,
+                "offset_elems": 0,
+                "dtype": normalized_type,
+                "immediate_bits": self._chipyard_scalar_bits_literal(
+                    normalized_type,
+                    serialized_arg.get("value"),
+                ),
+                "is_immediate": True,
+            }
+        source_ref = self._resolve_chipyard_value_source(
+            serialized_arg,
+            buffer_index_map=buffer_index_map,
+            input_index_map=input_index_map,
+            weight_index_map=weight_index_map,
+        )
+        if source_ref is None:
+            return None
+        buffer_entry = source_ref["buffer_entry"]
+        size_hint = buffer_entry.get("size_hint", [])
+        if not isinstance(size_hint, list):
+            return None
+        numel_hint = 1
+        for size_value in size_hint:
+            numel_hint *= int(size_value)
+        if numel_hint != 1:
+            return None
+        if normalized_type is None:
+            normalized_type = self._signature_type_from_torch_dtype_name(
+                buffer_entry.get("dtype")
+            )
+        return {
+            "source_kind": source_ref["source_kind"],
+            "source_index": int(source_ref["source_index"]),
+            "offset_elems": int(buffer_entry.get("layout_offset_hint", 0)),
+            "dtype": normalized_type,
+            "immediate_bits": "UINT64_C(0)",
+            "is_immediate": False,
+        }
+
+    def _chipyard_hint_int_value(self, value: Any, *, fallback: int = -1) -> int:
+        try:
+            return int(value)
+        except Exception:
+            return self._size_hint_int(value, fallback=fallback)
+
+    def _chipyard_hint_int_list(self, values: Any) -> Optional[list[int]]:
+        if not isinstance(values, (list, tuple)):
+            return None
+        hinted_values: list[int] = []
+        for value in values:
+            hinted_value = self._chipyard_hint_int_value(value, fallback=-1)
+            if hinted_value < 0:
+                return None
+            hinted_values.append(hinted_value)
+        return hinted_values
+
+    def _normalize_chipyard_tensor_view_override(
+        self,
+        view_override: Any,
+    ) -> Optional[tuple[list[int], list[int], int]]:
+        if not isinstance(view_override, dict):
+            return None
+        size_values = view_override.get("size_hint")
+        if not isinstance(size_values, (list, tuple)):
+            size_values = view_override.get("size")
+        stride_values = view_override.get("stride_hint")
+        if not isinstance(stride_values, (list, tuple)):
+            stride_values = view_override.get("stride")
+        size_hint = self._chipyard_hint_int_list(size_values)
+        stride_hint = self._chipyard_hint_int_list(stride_values)
+        if size_hint is None or stride_hint is None:
+            return None
+        if (
+            len(size_hint) != len(stride_hint)
+            or len(size_hint) > CHIPYARD_MAX_TENSOR_RANK
+        ):
+            return None
+        offset_value = view_override.get(
+            "offset_hint",
+            view_override.get(
+                "layout_offset_hint",
+                view_override.get("offset", 0),
+            ),
+        )
+        offset_hint = self._chipyard_hint_int_value(offset_value, fallback=0)
+        return size_hint, stride_hint, offset_hint
+
+    def _chipyard_valid_tensor_view_override(
+        self,
+        view_override: Any,
+    ) -> Optional[dict[str, Any]]:
+        if self._normalize_chipyard_tensor_view_override(view_override) is None:
+            return None
+        return view_override if isinstance(view_override, dict) else None
+
+    @staticmethod
+    def _chipyard_runtime_arg_is_output_pointer(runtime_name: str) -> bool:
+        return runtime_name.startswith("out_ptr") or runtime_name.startswith("in_out_ptr")
+
+    @staticmethod
+    def _chipyard_dtype_signature_name(dtype_name: Any) -> Optional[str]:
+        if dtype_name is None:
+            return None
+        normalized = str(dtype_name).strip().lower()
+        while normalized.startswith("*"):
+            normalized = normalized[1:]
+        normalized = normalized.split(".")[-1]
+        return {
+            "bool": "i1",
+            "i1": "i1",
+            "int8": "i8",
+            "i8": "i8",
+            "uint8": "u8",
+            "u8": "u8",
+            "int16": "i16",
+            "i16": "i16",
+            "uint16": "u16",
+            "u16": "u16",
+            "float16": "fp16",
+            "half": "fp16",
+            "fp16": "fp16",
+            "f16": "fp16",
+            "bfloat16": "bf16",
+            "bf16": "bf16",
+            "int32": "i32",
+            "i32": "i32",
+            "uint32": "u32",
+            "u32": "u32",
+            "float": "fp32",
+            "float32": "fp32",
+            "fp32": "fp32",
+            "f32": "fp32",
+            "int64": "i64",
+            "i64": "i64",
+            "uint64": "u64",
+            "u64": "u64",
+            "double": "fp64",
+            "float64": "fp64",
+            "fp64": "fp64",
+            "f64": "fp64",
+        }.get(normalized)
+
+    @classmethod
+    def _chipyard_dtype_nbytes(cls, dtype_name: Any) -> Optional[int]:
+        signature_name = cls._chipyard_dtype_signature_name(dtype_name)
+        if signature_name is None:
+            return None
+        return {
+            "i1": 1,
+            "i8": 1,
+            "u8": 1,
+            "i16": 2,
+            "u16": 2,
+            "fp16": 2,
+            "bf16": 2,
+            "i32": 4,
+            "u32": 4,
+            "fp32": 4,
+            "i64": 8,
+            "u64": 8,
+            "fp64": 8,
+        }.get(signature_name)
+
+    @classmethod
+    def _chipyard_view_dtype_matches_signature(
+        cls,
+        view_override: dict[str, Any],
+        signature_type: str,
+    ) -> bool:
+        view_dtype = cls._chipyard_dtype_signature_name(view_override.get("dtype"))
+        signature_dtype = cls._chipyard_dtype_signature_name(signature_type)
+        if view_dtype is None or signature_dtype is None:
+            return True
+        return view_dtype == signature_dtype
+
+    @staticmethod
+    def _chipyard_int_field(value: Any) -> Optional[int]:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return int(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if re.fullmatch(r"[+-]?\d+", text):
+                return int(text)
+        return None
+
+    @classmethod
+    def _chipyard_entry_nbytes(cls, entry: Any) -> Optional[int]:
+        if not isinstance(entry, dict):
+            return None
+        for key in ("nbytes_hint", "input_nbytes", "weight_nbytes", "nbytes"):
+            nbytes = cls._chipyard_int_field(entry.get(key))
+            if nbytes is not None and nbytes > 0:
+                return nbytes
+        nbytes_expr = cls._chipyard_int_field(entry.get("nbytes_expr"))
+        if nbytes_expr is not None and nbytes_expr > 0:
+            return nbytes_expr
+        return None
+
+    @classmethod
+    def _chipyard_source_capacity_elems(
+        cls,
+        source_ref: dict[str, Any],
+        signature_type: str,
+    ) -> Optional[int]:
+        source_buffer_entry = source_ref.get("source_buffer_entry")
+        nbytes = cls._chipyard_entry_nbytes(source_buffer_entry)
+        if nbytes is None:
+            nbytes = cls._chipyard_entry_nbytes(source_ref.get("buffer_entry"))
+        elem_nbytes = cls._chipyard_dtype_nbytes(signature_type)
+        if nbytes is None or elem_nbytes is None or elem_nbytes <= 0:
+            return None
+        return nbytes // elem_nbytes
+
+    @staticmethod
+    def _chipyard_storage_index_span(
+        size_hint: list[int],
+        stride_hint: list[int],
+        offset_elems: int,
+    ) -> Optional[tuple[int, int]]:
+        if len(size_hint) != len(stride_hint):
+            return None
+        if offset_elems < 0:
+            return None
+        if any(int(size_value) < 0 for size_value in size_hint):
+            return None
+        if any(int(size_value) == 0 for size_value in size_hint):
+            return (0, -1)
+        min_index = int(offset_elems)
+        max_index = int(offset_elems)
+        for size_value, stride_value in zip(size_hint, stride_hint):
+            span = max(int(size_value) - 1, 0) * int(stride_value)
+            if span < 0:
+                min_index += span
+            else:
+                max_index += span
+        if min_index < 0:
+            return None
+        return min_index, max_index
+
+    @staticmethod
+    def _chipyard_required_storage_elems(
+        size_hint: list[int],
+        stride_hint: list[int],
+        offset_elems: int,
+    ) -> Optional[int]:
+        storage_span = ChipyardWrapperCodegen._chipyard_storage_index_span(
+            size_hint,
+            stride_hint,
+            offset_elems,
+        )
+        if storage_span is None:
+            return None
+        min_index, max_index = storage_span
+        if max_index < min_index:
+            return 0
+        return max_index + 1
+
+    def _chipyard_tensor_view_storage_span(
+        self,
+        view_override: Any,
+    ) -> Optional[tuple[int, int]]:
+        normalized_override = self._normalize_chipyard_tensor_view_override(
+            view_override
+        )
+        if normalized_override is None:
+            return None
+        size_hint, stride_hint, offset_elems = normalized_override
+        return self._chipyard_storage_index_span(
+            size_hint,
+            stride_hint,
+            offset_elems,
+        )
+
+    def _chipyard_tensor_view_fits_source(
+        self,
+        view_override: dict[str, Any],
+        source_ref: dict[str, Any],
+        signature_type: str,
+    ) -> bool:
+        normalized_override = self._normalize_chipyard_tensor_view_override(view_override)
+        if normalized_override is None:
+            return False
+        size_hint, stride_hint, offset_elems = normalized_override
+        required_elems = self._chipyard_required_storage_elems(
+            size_hint,
+            stride_hint,
+            offset_elems,
+        )
+        if required_elems is None:
+            return False
+        capacity_elems = self._chipyard_source_capacity_elems(
+            source_ref,
+            signature_type,
+        )
+        if capacity_elems is None:
+            return True
+        return required_elems <= capacity_elems
+
+    def _chipyard_tensor_view_is_usable_for_source(
+        self,
+        view_override: Any,
+        source_ref: dict[str, Any],
+        signature_type: str,
+    ) -> Optional[dict[str, Any]]:
+        view_override = self._chipyard_valid_tensor_view_override(view_override)
+        if view_override is None:
+            return None
+        if not self._chipyard_view_dtype_matches_signature(view_override, signature_type):
+            return None
+        if not self._chipyard_tensor_view_fits_source(
+            view_override,
+            source_ref,
+            signature_type,
+        ):
+            return None
+        return view_override
+
+    def _chipyard_source_match_names(
+        self,
+        serialized_arg: Any,
+        source_ref: dict[str, Any],
+    ) -> tuple[set[str], set[str]]:
+        raw_names: set[str] = set()
+        if isinstance(serialized_arg, dict):
+            for key in ("name", "alias_of"):
+                value = serialized_arg.get(key)
+                if value:
+                    raw_names.add(str(value))
+        for key in ("source_name", "view_name"):
+            value = source_ref.get(key)
+            if value:
+                raw_names.add(str(value))
+        for entry_key in ("buffer_entry", "view_buffer_entry", "source_buffer_entry"):
+            entry = source_ref.get(entry_key)
+            if not isinstance(entry, dict):
+                continue
+            for key in ("name", "alias_of"):
+                value = entry.get(key)
+                if value:
+                    raw_names.add(str(value))
+        resolved_names = {self._resolve_chipyard_alias_name(name) for name in raw_names}
+        return raw_names, resolved_names
+
+    def _chipyard_deferred_input_match_names(
+        self,
+        deferred_input: dict[str, Any],
+    ) -> tuple[set[str], set[str]]:
+        raw_names: set[str] = set()
+        for key in ("name", "alias_of", "source_name", "view_name"):
+            value = deferred_input.get(key)
+            if value:
+                raw_names.add(str(value))
+        resolved_names = {self._resolve_chipyard_alias_name(name) for name in raw_names}
+        return raw_names, resolved_names
+
+    def _select_chipyard_deferred_site_view_override(
+        self,
+        *,
+        runtime_name: str,
+        signature_type: str,
+        serialized_arg: Any,
+        source_ref: dict[str, Any],
+        deferred_site_inputs: list[dict[str, Any]],
+        consumed_deferred_site_input_indices: set[int],
+    ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        if self._chipyard_runtime_arg_is_output_pointer(runtime_name):
+            return None, None
+        source_raw_names, source_resolved_names = self._chipyard_source_match_names(
+            serialized_arg,
+            source_ref,
+        )
+        candidates: list[tuple[int, dict[str, Any], set[str], set[str]]] = []
+        for candidate_index, deferred_input in enumerate(deferred_site_inputs):
+            if candidate_index in consumed_deferred_site_input_indices:
+                continue
+            view_override = self._chipyard_tensor_view_is_usable_for_source(
+                deferred_input,
+                source_ref,
+                signature_type,
+            )
+            if view_override is None:
+                continue
+            candidate_raw_names, candidate_resolved_names = (
+                self._chipyard_deferred_input_match_names(deferred_input)
+            )
+            candidates.append(
+                (
+                    candidate_index,
+                    view_override,
+                    candidate_raw_names,
+                    candidate_resolved_names,
+                )
+            )
+
+        def pick_unique(
+            matches: list[tuple[int, dict[str, Any], set[str], set[str]]],
+            match_kind: str,
+        ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+            if len(matches) == 1:
+                consumed_deferred_site_input_indices.add(matches[0][0])
+                return matches[0][1], None
+            if len(matches) > 1:
+                return (
+                    None,
+                    f"ambiguous {match_kind} deferred input view override for {runtime_name!r}",
+                )
+            return None, None
+
+        view_override, error_reason = pick_unique(
+            [
+                candidate
+                for candidate in candidates
+                if candidate[2] and candidate[2].intersection(source_raw_names)
+            ],
+            "exact-name",
+        )
+        if view_override is not None or error_reason is not None:
+            return view_override, error_reason
+
+        view_override, error_reason = pick_unique(
+            [
+                candidate
+                for candidate in candidates
+                if candidate[3] and candidate[3].intersection(source_resolved_names)
+            ],
+            "alias-root",
+        )
+        if view_override is not None or error_reason is not None:
+            return view_override, error_reason
+
+        source_span = self._chipyard_tensor_view_storage_span(
+            source_ref.get("buffer_entry")
+        )
+        span_matches: list[tuple[int, dict[str, Any], set[str], set[str]]] = []
+        if source_span is not None:
+            span_matches = [
+                candidate
+                for candidate in candidates
+                if self._chipyard_tensor_view_storage_span(candidate[1])
+                == source_span
+            ]
+        view_override, error_reason = pick_unique(
+            span_matches,
+            "exact-span",
+        )
+        if view_override is not None or error_reason is not None:
+            return view_override, error_reason
+
+        return None, None
+
+    def _build_chipyard_tensor_arg_plan(
+        self,
+        serialized_arg: Any,
+        signature_type: str,
+        *,
+        buffer_index_map: dict[str, int],
+        input_index_map: dict[str, int],
+        weight_index_map: dict[str, int],
+        view_override: Optional[dict[str, Any]] = None,
+        source_ref: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
+        if source_ref is None:
+            source_ref = self._resolve_chipyard_value_source(
+                serialized_arg,
+                buffer_index_map=buffer_index_map,
+                input_index_map=input_index_map,
+                weight_index_map=weight_index_map,
+            )
+        if source_ref is None:
+            return None
+        buffer_entry = source_ref["buffer_entry"]
+        if view_override is not None:
+            view_override = self._chipyard_tensor_view_is_usable_for_source(
+                view_override,
+                source_ref,
+                signature_type,
+            )
+            if view_override is None:
+                return None
+            normalized_override = self._normalize_chipyard_tensor_view_override(
+                view_override
+            )
+            assert normalized_override is not None
+            size_hint, stride_hint, offset_elems = normalized_override
+        else:
+            size_hint = buffer_entry.get("size_hint", [])
+            stride_hint = buffer_entry.get("stride_hint", [])
+            if not isinstance(size_hint, list) or not isinstance(stride_hint, list):
+                return None
+            offset_elems = int(buffer_entry.get("layout_offset_hint", 0))
+            if not self._chipyard_tensor_view_fits_source(
+                {
+                    "size_hint": size_hint,
+                    "stride_hint": stride_hint,
+                    "offset_hint": offset_elems,
+                },
+                source_ref,
+                signature_type,
+            ):
+                return None
+        rank = len(size_hint)
+        if rank > CHIPYARD_MAX_TENSOR_RANK:
+            return None
+        padded_sizes = [int(value) for value in size_hint] + [1] * (
+            CHIPYARD_MAX_TENSOR_RANK - rank
+        )
+        padded_strides = [int(value) for value in stride_hint] + [1] * (
+            CHIPYARD_MAX_TENSOR_RANK - rank
+        )
+        return {
+            "source_kind": source_ref["source_kind"],
+            "source_index": int(source_ref["source_index"]),
+            "offset_elems": int(offset_elems),
+            "rank": rank,
+            "dtype": signature_type[1:],
+            "sizes": padded_sizes,
+            "strides": padded_strides,
+        }
+
+    def _build_chipyard_launch_instance_plan(
+        self,
+        *,
+        step_index: int,
+        kernel_name: str,
+        kernel_info: dict[str, Any],
+        step_args: list[Any],
+        step_arg_names: list[str],
+        step_arg_types: list[Optional[str]],
+        signature_items: list[tuple[str, str]],
+        site_id: str,
+        buffer_index_map: dict[str, int],
+        input_index_map: dict[str, int],
+        weight_index_map: dict[str, int],
+        view_overrides_by_arg_index: Optional[dict[int, dict[str, Any]]] = None,
+        deferred_site_inputs: Optional[list[dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        plan: dict[str, Any] = {
+            "step_index": step_index,
+            "kernel_name": kernel_name,
+            "site_id": site_id,
+            "signature_items": list(signature_items),
+            "step_args": list(step_args),
+            "step_arg_names": list(step_arg_names),
+            "step_arg_types": list(step_arg_types),
+            "tensor_plans": [],
+            "scalar_plans": [],
+            "runtime_args": [],
+            "scalar_plan_index_by_arg_index": {},
+            "supported": True,
+            "error_reason": "",
+        }
+        step_arg_index_by_name: dict[str, int] = {}
+        for arg_index, arg_name in enumerate(step_arg_names[: len(step_args)]):
+            step_arg_index_by_name.setdefault(arg_name, arg_index)
+        plan["step_arg_index_by_name"] = step_arg_index_by_name
+
+        if view_overrides_by_arg_index is None:
+            view_overrides_by_arg_index = {}
+        if deferred_site_inputs is None:
+            deferred_site_inputs = []
+
+        pointer_source_refs_by_arg_index: dict[int, dict[str, Any]] = {}
+        for runtime_name, signature_type in signature_items:
+            if not signature_type.startswith("*"):
+                continue
+            arg_index = step_arg_index_by_name.get(runtime_name)
+            if arg_index is None or arg_index >= len(step_args):
+                continue
+            source_ref = self._resolve_chipyard_value_source(
+                step_args[arg_index],
+                buffer_index_map=buffer_index_map,
+                input_index_map=input_index_map,
+                weight_index_map=weight_index_map,
+            )
+            if source_ref is None:
+                continue
+            pointer_source_refs_by_arg_index.setdefault(arg_index, source_ref)
+
+        for arg_index, serialized_arg in enumerate(step_args):
+            signature_type = (
+                step_arg_types[arg_index] if arg_index < len(step_arg_types) else None
+            )
+            if signature_type is not None and signature_type.startswith("*"):
+                continue
+            scalar_plan = self._build_chipyard_scalar_arg_plan(
+                serialized_arg,
+                signature_type,
+                buffer_index_map=buffer_index_map,
+                input_index_map=input_index_map,
+                weight_index_map=weight_index_map,
+            )
+            if scalar_plan is None:
+                continue
+            plan["scalar_plan_index_by_arg_index"][arg_index] = len(
+                plan["scalar_plans"]
+            )
+            plan["scalar_plans"].append(scalar_plan)
+
+        consumed_deferred_site_input_indices: set[int] = set()
+        for runtime_name, signature_type in signature_items:
+            arg_index = step_arg_index_by_name.get(runtime_name)
+            if arg_index is None:
+                plan["supported"] = False
+                plan["error_reason"] = (
+                    f"missing runtime arg binding for {runtime_name!r}"
+                )
+                return plan
+            serialized_arg = step_args[arg_index]
+            if signature_type.startswith("*"):
+                source_ref = pointer_source_refs_by_arg_index.get(arg_index)
+                if source_ref is None:
+                    source_ref = self._resolve_chipyard_value_source(
+                        serialized_arg,
+                        buffer_index_map=buffer_index_map,
+                        input_index_map=input_index_map,
+                        weight_index_map=weight_index_map,
+                    )
+                if source_ref is None:
+                    plan["supported"] = False
+                    plan["error_reason"] = (
+                        f"unsupported tensor launch binding for {runtime_name!r}"
+                    )
+                    return plan
+
+                raw_view_override = self._chipyard_valid_tensor_view_override(
+                    view_overrides_by_arg_index.get(arg_index)
+                )
+                view_override = None
+                if raw_view_override is not None:
+                    view_override = self._chipyard_tensor_view_is_usable_for_source(
+                        raw_view_override,
+                        source_ref,
+                        signature_type,
+                    )
+                    if view_override is None:
+                        plan["supported"] = False
+                        plan["error_reason"] = (
+                            f"raw tensor view override rejected for {runtime_name!r}"
+                        )
+                        return plan
+
+                if view_override is None and deferred_site_inputs:
+                    view_override, error_reason = (
+                        self._select_chipyard_deferred_site_view_override(
+                            runtime_name=runtime_name,
+                            signature_type=signature_type,
+                            serialized_arg=serialized_arg,
+                            source_ref=source_ref,
+                            deferred_site_inputs=deferred_site_inputs,
+                            consumed_deferred_site_input_indices=consumed_deferred_site_input_indices,
+                        )
+                    )
+                    if error_reason is not None:
+                        plan["supported"] = False
+                        plan["error_reason"] = (
+                            f"unsupported tensor launch binding for {runtime_name!r}: {error_reason}"
+                        )
+                        return plan
+
+                tensor_plan = self._build_chipyard_tensor_arg_plan(
+                    serialized_arg,
+                    signature_type,
+                    buffer_index_map=buffer_index_map,
+                    input_index_map=input_index_map,
+                    weight_index_map=weight_index_map,
+                    view_override=view_override,
+                    source_ref=source_ref,
+                )
+                if tensor_plan is None:
+                    plan["supported"] = False
+                    plan["error_reason"] = (
+                        f"unsupported tensor launch binding for {runtime_name!r}"
+                    )
+                    return plan
+                plan["runtime_args"].append(
+                    {
+                        "kind": "tensor",
+                        "plan_index": len(plan["tensor_plans"]),
+                    }
+                )
+                plan["tensor_plans"].append(tensor_plan)
+                continue
+            scalar_plan_index = plan["scalar_plan_index_by_arg_index"].get(arg_index)
+            if scalar_plan_index is None:
+                scalar_plan = self._build_chipyard_scalar_arg_plan(
+                    serialized_arg,
+                    signature_type,
+                    buffer_index_map=buffer_index_map,
+                    input_index_map=input_index_map,
+                    weight_index_map=weight_index_map,
+                )
+                if scalar_plan is None:
+                    plan["supported"] = False
+                    plan["error_reason"] = (
+                        f"unsupported scalar launch binding for {runtime_name!r}"
+                    )
+                    return plan
+                scalar_plan_index = len(plan["scalar_plans"])
+                plan["scalar_plan_index_by_arg_index"][arg_index] = scalar_plan_index
+                plan["scalar_plans"].append(scalar_plan)
+            plan["runtime_args"].append(
+                {
+                    "kind": "scalar",
+                    "plan_index": int(scalar_plan_index),
+                }
+            )
+        return plan
+
+    def _emit_chipyard_launch_runtime_plans(
+        self,
+        *,
+        runner_lines: list[str],
+        declared_kernels: dict[str, list[tuple[str, str]]],
+        launch_instances: list[dict[str, Any]],
+        launch_instance_index_by_step: dict[int, int],
+        ordered_deferred_autotune_sites: list[dict[str, Any]],
+        kernel_map: dict[str, dict[str, Any]],
+        buffer_index_map: dict[str, int],
+        emit_runner_debug_comments: bool,
+    ) -> int:
+        signature_index_by_types: dict[tuple[str, ...], int] = {}
+        signature_types_by_index: list[tuple[str, ...]] = []
+        kernel_symbol_plans: list[dict[str, Any]] = []
+        kernel_index_by_name: dict[str, int] = {}
+        kernel_indices_by_signature: dict[int, list[int]] = {}
+        for kernel_name, signature_items in sorted(declared_kernels.items()):
+            signature_types = tuple(signature_type for _, signature_type in signature_items)
+            signature_index = signature_index_by_types.get(signature_types)
+            if signature_index is None:
+                signature_index = len(signature_types_by_index)
+                signature_index_by_types[signature_types] = signature_index
+                signature_types_by_index.append(signature_types)
+            kernel_index = len(kernel_symbol_plans)
+            kernel_index_by_name[kernel_name] = kernel_index
+            kernel_symbol_plans.append(
+                {
+                    "kernel_name": kernel_name,
+                    "signature_index": signature_index,
+                    "signature_types": signature_types,
+                }
+            )
+            kernel_indices_by_signature.setdefault(signature_index, []).append(
+                kernel_index
+            )
+
+        for launch_instance in launch_instances:
+            signature_types = tuple(
+                signature_type
+                for _runtime_name, signature_type in launch_instance.get(
+                    "signature_items", []
+                )
+            )
+            launch_instance["signature_index"] = signature_index_by_types.get(
+                signature_types, -1
+            )
+            launch_instance["default_kernel_index"] = kernel_index_by_name.get(
+                str(launch_instance.get("default_kernel_name", "")),
+                -1,
+            )
+            if (
+                bool(launch_instance.get("supported", True))
+                and int(launch_instance["signature_index"]) < 0
+            ):
+                launch_instance["supported"] = False
+                launch_instance["error_reason"] = (
+                    f"missing signature dispatcher for {launch_instance.get('kernel_name', 'unknown_kernel')}"
+                )
+            if (
+                bool(launch_instance.get("supported", True))
+                and int(launch_instance["default_kernel_index"]) < 0
+            ):
+                launch_instance["supported"] = False
+                launch_instance["error_reason"] = (
+                    f"missing kernel symbol for {launch_instance.get('default_kernel_name', 'unknown_kernel')}"
+                )
+
+        for site in ordered_deferred_autotune_sites:
+            site_candidate_entries: list[dict[str, Any]] = []
+            dispatch_reasons: list[str] = []
+            if bool(site.get("dispatch_reason", "")):
+                dispatch_reasons.extend(
+                    reason
+                    for reason in str(site.get("dispatch_reason", "")).split("; ")
+                    if reason
+                )
+            for choice_index, choice in enumerate(site.get("choices", [])):
+                if not isinstance(choice, dict):
+                    continue
+                kernel_name = str(choice.get("kernel_name", ""))
+                if not kernel_name:
+                    continue
+                raw_candidate_index = choice.get("candidate_index")
+                candidate_index = (
+                    int(raw_candidate_index)
+                    if isinstance(raw_candidate_index, int)
+                    and not isinstance(raw_candidate_index, bool)
+                    else choice_index
+                )
+                kernel_index = kernel_index_by_name.get(kernel_name, -1)
+                if kernel_index < 0:
+                    dispatch_reasons.append(
+                        f"candidate kernel {kernel_name} is not available in the runner symbol table"
+                    )
+                raw_kernel_name = str(
+                    choice.get("raw_kernel_name")
+                    or choice.get("choice_name")
+                    or kernel_name
+                )
+                normalized_kernel_name = self._chipyard_normalized_kernel_name(
+                    kernel_name
+                )
+                config_entries = self._chipyard_choice_config_log_entries(choice)
+                site_candidate_entries.append(
+                    {
+                        "candidate_index": candidate_index,
+                        "kernel_name": kernel_name,
+                        "raw_kernel_name": raw_kernel_name,
+                        "normalized_kernel_name": normalized_kernel_name,
+                        "kernel_index": kernel_index,
+                        "config_entries": config_entries,
+                    }
+                )
+            site["candidate_entries"] = site_candidate_entries
+            site["dispatch_supported"] = bool(
+                site.get("dispatch_supported", False)
+            ) and not dispatch_reasons
+            site["dispatch_reason"] = (
+                "; ".join(dict.fromkeys(dispatch_reasons)) if dispatch_reasons else ""
+            )
+
+        for instance_index, launch_instance in enumerate(launch_instances):
+            tensor_plans = list(launch_instance.get("tensor_plans", []))
+            scalar_plans = list(launch_instance.get("scalar_plans", []))
+            runtime_args = list(launch_instance.get("runtime_args", []))
+            if tensor_plans:
+                runner_lines.extend(
+                    [
+                        "static const ChipyardTensorArgPlan "
+                        f"kChipyardLaunchInstance{instance_index}TensorArgs[] = {{",
+                        *[
+                            "  {"
+                            f"{self._chipyard_source_kind_literal(str(plan.get('source_kind', 'none')))}, "
+                            f"static_cast<int32_t>({int(plan.get('source_index', -1))}), "
+                            f"static_cast<int32_t>({int(plan.get('offset_elems', 0))}), "
+                            f"static_cast<int32_t>({int(plan.get('rank', 0))}), "
+                            f"ChipyardDType::{self._chipyard_dtype_enum_name(plan.get('dtype'))}, "
+                            "{"
+                            + ", ".join(
+                                f"static_cast<int64_t>({int(value)})"
+                                for value in plan.get("sizes", [1, 1, 1, 1])
+                            )
+                            + "}, {"
+                            + ", ".join(
+                                f"static_cast<int64_t>({int(value)})"
+                                for value in plan.get("strides", [1, 1, 1, 1])
+                            )
+                            + "}"
+                            "},"
+                            for plan in tensor_plans
+                        ],
+                        "};",
+                        "",
+                    ]
+                )
+            if scalar_plans:
+                runner_lines.extend(
+                    [
+                        "static const ChipyardScalarArgPlan "
+                        f"kChipyardLaunchInstance{instance_index}ScalarArgs[] = {{",
+                        *[
+                            "  {"
+                            f"{self._chipyard_source_kind_literal(str(plan.get('source_kind', 'none')))}, "
+                            f"static_cast<int32_t>({int(plan.get('source_index', -1))}), "
+                            f"static_cast<int32_t>({int(plan.get('offset_elems', 0))}), "
+                            f"ChipyardDType::{self._chipyard_dtype_enum_name(plan.get('dtype'))}, "
+                            f"{str(plan.get('immediate_bits', 'UINT64_C(0)'))}, "
+                            f"static_cast<int32_t>({1 if bool(plan.get('is_immediate', False)) else 0})"
+                            "},"
+                            for plan in scalar_plans
+                        ],
+                        "};",
+                        "",
+                    ]
+                )
+            if runtime_args:
+                runner_lines.extend(
+                    [
+                        "static const ChipyardRuntimeArgPlan "
+                        f"kChipyardLaunchInstance{instance_index}RuntimeArgs[] = {{",
+                        *[
+                            "  {"
+                            f"ChipyardRuntimeArgKind::{str(arg_plan.get('kind', 'scalar')).capitalize()}, "
+                            f"static_cast<int32_t>({int(arg_plan.get('plan_index', -1))})"
+                            "},"
+                            for arg_plan in runtime_args
+                        ],
+                        "};",
+                        "",
+                    ]
+                )
+
+            grid_helper_name = f"grid_step_{int(launch_instance.get('step_index', instance_index))}"
+            launch_instance["grid_helper_name"] = grid_helper_name
+            runner_lines.extend(
+                [
+                    "static int "
+                    f"{grid_helper_name}("
+                    "RunnerState& state, "
+                    "int32_t candidate_index, "
+                    "uint32_t* grid_0, "
+                    "uint32_t* grid_1, "
+                    "uint32_t* grid_2) {",
+                    "  if (grid_0 == nullptr || grid_1 == nullptr || grid_2 == nullptr) {",
+                    "    return -1;",
+                    "  }",
+                ]
+            )
+            if not bool(launch_instance.get("supported", True)):
+                runner_lines.extend(
+                    [
+                        f'  (void)state; (void)candidate_index; // {self._cpp_comment(launch_instance.get("error_reason", "unsupported launch instance"))}',
+                        "  return -1;",
+                        "}",
+                        "",
+                    ]
+                )
+                continue
+
+            step_arg_index_by_name = dict(launch_instance.get("step_arg_index_by_name", {}))
+            grid_sources: list[tuple[Optional[int], Optional[tuple[int, int, int]], Any]] = []
+            default_kernel_name = str(launch_instance.get("kernel_name", ""))
+            default_kernel_info = kernel_map.get(default_kernel_name, {})
+            default_grid_expr = self._kernel_grid_expr(default_kernel_info)
+            default_grid_args = self._concrete_grid_args(default_kernel_info)
+            grid_sources.append((None, default_grid_args, default_grid_expr))
+            site_index = int(launch_instance.get("autotune_site_index", -1))
+            site_entry = (
+                ordered_deferred_autotune_sites[site_index]
+                if 0 <= site_index < len(ordered_deferred_autotune_sites)
+                else None
+            )
+            if isinstance(site_entry, dict) and bool(site_entry.get("dispatch_supported", False)):
+                for choice in site_entry.get("choices", []):
+                    if not isinstance(choice, dict):
+                        continue
+                    grid_sources.append(
+                        (
+                            int(choice.get("candidate_index", 0)),
+                            self._concrete_grid_args(choice),
+                            self._kernel_grid_expr(choice),
+                        )
+                    )
+
+            used_arg_names: list[str] = []
+            for arg_name in launch_instance.get("step_arg_names", [])[
+                : len(launch_instance.get("step_args", []))
+            ]:
+                fragments: list[str] = []
+                for _candidate_index, concrete_grid_args, grid_expr in grid_sources:
+                    if concrete_grid_args is not None or grid_expr is None:
+                        continue
+                    fragments.extend(str(value) for value in getattr(grid_expr, "prefix", []))
+                    fragments.extend(
+                        [
+                            str(getattr(grid_expr, "x_grid", 1)),
+                            str(getattr(grid_expr, "y_grid", 1)),
+                            str(getattr(grid_expr, "z_grid", 1)),
+                        ]
+                    )
+                if fragments and any(
+                    re.search(
+                        rf"(?<![A-Za-z0-9_]){re.escape(str(arg_name))}(?![A-Za-z0-9_])",
+                        fragment,
+                    )
+                    for fragment in fragments
+                ):
+                    used_arg_names.append(str(arg_name))
+
+            grid_helper_failed = False
+            for arg_name in used_arg_names:
+                arg_index = step_arg_index_by_name.get(arg_name)
+                if arg_index is None:
+                    continue
+                scalar_plan_index = launch_instance.get(
+                    "scalar_plan_index_by_arg_index", {}
+                ).get(arg_index)
+                if scalar_plan_index is None:
+                    runner_lines.extend(
+                        [
+                            f"  (void)state; (void)candidate_index; // missing scalar grid binding for {self._cpp_comment(arg_name)}",
+                            "  return -1;",
+                            "}",
+                            "",
+                        ]
+                    )
+                    grid_helper_failed = True
+                    break
+                scalar_plans = launch_instance.get("scalar_plans", [])
+                scalar_plan = (
+                    scalar_plans[scalar_plan_index]
+                    if 0 <= scalar_plan_index < len(scalar_plans)
+                    else {}
+                )
+                signature_type = None
+                step_arg_types = launch_instance.get("step_arg_types", [])
+                if arg_index < len(step_arg_types):
+                    signature_type = step_arg_types[arg_index]
+                if signature_type is None:
+                    signature_type = scalar_plan.get("dtype")
+                cpp_type = self._cpp_scalar_type(signature_type)
+                runner_lines.extend(
+                    [
+                        f"  {cpp_type} arg{arg_index};",
+                        "  if (chipyard_load_scalar_arg<"
+                        f"{cpp_type}>("
+                        f"state, kChipyardLaunchInstance{instance_index}ScalarArgs[{scalar_plan_index}], &arg{arg_index}) != 0) return -1;",
+                    ]
+                )
+                if str(arg_name).isidentifier() and str(arg_name) != f"arg{arg_index}":
+                    runner_lines.append(f"  const auto {arg_name} = arg{arg_index};")
+            if grid_helper_failed:
+                continue
+
+            if emit_runner_debug_comments:
+                runner_lines.append(
+                    f"  // launch_instance: {int(launch_instance.get('step_index', instance_index))}"
+                )
+
+            if isinstance(site_entry, dict) and bool(site_entry.get("dispatch_supported", False)):
+                runner_lines.append("  switch (candidate_index) {")
+                for choice in site_entry.get("choices", []):
+                    if not isinstance(choice, dict):
+                        continue
+                    candidate_index = int(choice.get("candidate_index", 0))
+                    candidate_fixed_grid_args = self._fixed_grid_extra_args(choice)
+                    candidate_grid_args = self._concrete_grid_args(choice)
+                    candidate_grid_expr = (
+                        None
+                        if candidate_fixed_grid_args is not None
+                        or candidate_grid_args is not None
+                        else self._materialize_grid_placeholders(
+                            self._kernel_grid_expr(choice),
+                            step_arg_index_by_name,
+                            len(launch_instance.get("step_args", [])),
+                        )
+                    )
+                    runner_lines.append(f"  case {candidate_index}: {{")
+                    if candidate_fixed_grid_args is not None:
+                        runner_lines.extend(
+                            [
+                                f"    *grid_0 = static_cast<uint32_t>({candidate_fixed_grid_args[0]});",
+                                f"    *grid_1 = static_cast<uint32_t>({candidate_fixed_grid_args[1]});",
+                                f"    *grid_2 = static_cast<uint32_t>({candidate_fixed_grid_args[2]});",
+                            ]
+                        )
+                    elif candidate_grid_args is not None:
+                        runner_lines.extend(
+                            [
+                                f"    *grid_0 = static_cast<uint32_t>({candidate_grid_args[0]});",
+                                f"    *grid_1 = static_cast<uint32_t>({candidate_grid_args[1]});",
+                                f"    *grid_2 = static_cast<uint32_t>({candidate_grid_args[2]});",
+                            ]
+                        )
+                    elif candidate_grid_expr is None:
+                        runner_lines.extend(
+                            [
+                                "    *grid_0 = 1;",
+                                "    *grid_1 = 1;",
+                                "    *grid_2 = 1;",
+                            ]
+                        )
+                    else:
+                        runner_lines.extend(
+                            [
+                                f"    {line}"
+                                for line in getattr(candidate_grid_expr, "prefix", [])
+                            ]
+                        )
+                        runner_lines.extend(
+                            [
+                                f"    *grid_0 = static_cast<uint32_t>({candidate_grid_expr.x_grid});",
+                                f"    *grid_1 = static_cast<uint32_t>({candidate_grid_expr.y_grid});",
+                                f"    *grid_2 = static_cast<uint32_t>({candidate_grid_expr.z_grid});",
+                            ]
+                        )
+                    runner_lines.extend(["    return 0;", "  }"])
+                runner_lines.extend(["  default:", "    return -1;", "  }", "}", ""])
+                continue
+
+            runner_lines.append("  (void)candidate_index;")
+            default_grid_expr = self._materialize_grid_placeholders(
+                default_grid_expr,
+                step_arg_index_by_name,
+                len(launch_instance.get("step_args", [])),
+            )
+            if default_grid_args is not None:
+                runner_lines.extend(
+                    [
+                        f"  *grid_0 = static_cast<uint32_t>({default_grid_args[0]});",
+                        f"  *grid_1 = static_cast<uint32_t>({default_grid_args[1]});",
+                        f"  *grid_2 = static_cast<uint32_t>({default_grid_args[2]});",
+                    ]
+                )
+            elif default_grid_expr is None:
+                runner_lines.extend(["  *grid_0 = 1;", "  *grid_1 = 1;", "  *grid_2 = 1;"])
+            else:
+                runner_lines.extend(
+                    [f"  {line}" for line in getattr(default_grid_expr, "prefix", [])]
+                )
+                runner_lines.extend(
+                    [
+                        f"  *grid_0 = static_cast<uint32_t>({default_grid_expr.x_grid});",
+                        f"  *grid_1 = static_cast<uint32_t>({default_grid_expr.y_grid});",
+                        f"  *grid_2 = static_cast<uint32_t>({default_grid_expr.z_grid});",
+                    ]
+                )
+            runner_lines.extend(["  return 0;", "}", ""])
+
+        if kernel_symbol_plans:
+            runner_lines.extend(
+                [
+                    f"constexpr std::size_t kChipyardKernelSymbolCount = {len(kernel_symbol_plans)};",
+                    "static const ChipyardKernelSymbolPlan kChipyardKernelSymbols[] = {",
+                    *[
+                        "  {"
+                        f"\"{self._cpp_comment(kernel_symbol['kernel_name'])}\", "
+                        f"static_cast<int32_t>({int(kernel_symbol['signature_index'])})"
+                        "},"
+                        for kernel_symbol in kernel_symbol_plans
+                    ],
+                    "};",
+                    "",
+                ]
+            )
+        else:
+            runner_lines.extend(
+                [
+                    "constexpr std::size_t kChipyardKernelSymbolCount = 0;",
+                    "static const ChipyardKernelSymbolPlan* kChipyardKernelSymbols = nullptr;",
+                    "",
+                ]
+            )
+
+        for signature_index, signature_types in enumerate(signature_types_by_index):
+            runner_lines.extend(
+                [
+                    "static int "
+                    f"dispatch_signature_{signature_index}("
+                    "RunnerState& state, "
+                    "const ChipyardLaunchInstancePlan& instance, "
+                    "int32_t kernel_index, "
+                    "int32_t gridX, "
+                    "int32_t gridY, "
+                    "int32_t gridZ, "
+                    "std::uint64_t* total_cycles) {",
+                    f"  if (instance.runtime_arg_count != static_cast<std::size_t>({len(signature_types)})) return -1;",
+                ]
+            )
+            call_locals: list[str] = []
+            for arg_index, signature_type in enumerate(signature_types):
+                if signature_type.startswith("*"):
+                    elem_cpp_type = self._cpp_scalar_type(signature_type[1:])
+                    runner_lines.extend(
+                        [
+                            f"  if (instance.runtime_args[{arg_index}].kind != ChipyardRuntimeArgKind::Tensor) return -1;",
+                            f"  StridedMemRefType<{elem_cpp_type}, {CHIPYARD_MAX_TENSOR_RANK}> desc{arg_index}{{}};",
+                            f"  UnrankedMemRefType<{elem_cpp_type}> arg{arg_index}{{}};",
+                            f"  if (chipyard_make_tensor_arg<{elem_cpp_type}>(state, instance.tensor_args[instance.runtime_args[{arg_index}].plan_index], &desc{arg_index}, &arg{arg_index}) != 0) return -1;",
+                        ]
+                    )
+                    call_locals.extend(
+                        [f"arg{arg_index}.rank", f"arg{arg_index}.descriptor"]
+                    )
+                else:
+                    cpp_type = self._cpp_scalar_type(signature_type)
+                    runner_lines.extend(
+                        [
+                            f"  if (instance.runtime_args[{arg_index}].kind != ChipyardRuntimeArgKind::Scalar) return -1;",
+                            f"  {cpp_type} arg{arg_index};",
+                            f"  if (chipyard_load_scalar_arg<{cpp_type}>(state, instance.scalar_args[instance.runtime_args[{arg_index}].plan_index], &arg{arg_index}) != 0) return -1;",
+                        ]
+                    )
+                    call_locals.append(f"arg{arg_index}")
+            call_locals.extend(["gridX", "gridY", "gridZ", "pidX", "pidY", "pidZ"])
+            runner_lines.extend(
+                [
+                    "  const std::uint64_t cycle_start = rdcycle();",
+                    "  switch (kernel_index) {",
+                ]
+            )
+            for kernel_index in kernel_indices_by_signature.get(signature_index, []):
+                kernel_name = str(kernel_symbol_plans[kernel_index]["kernel_name"])
+                runner_lines.extend(
+                    [
+                        f"    case {kernel_index}:",
+                        "      #pragma omp parallel for collapse(3) num_threads(CHIPYARD_OMP_NUM_THREADS) schedule(static)",
+                        "      for (int32_t pidX = 0; pidX < gridX; ++pidX) {",
+                        "        for (int32_t pidY = 0; pidY < gridY; ++pidY) {",
+                        "          for (int32_t pidZ = 0; pidZ < gridZ; ++pidZ) {",
+                        f"            {kernel_name}({', '.join(call_locals)});"
+                        if call_locals
+                        else f"            {kernel_name}();",
+                        "          }",
+                        "        }",
+                        "      }",
+                        "      break;",
+                    ]
+                )
+            runner_lines.extend(
+                [
+                    "    default:",
+                    "      return -1;",
+                    "  }",
+                    "  const std::uint64_t cycle_end = rdcycle();",
+                    "  if (total_cycles != nullptr) {",
+                    "    *total_cycles += (cycle_end - cycle_start);",
+                    "  }",
+                    "  return 0;",
+                    "}",
+                    "",
+                ]
+            )
+
+        autotune_site_entries: list[str] = []
+        if ordered_deferred_autotune_sites:
+            for site_index, site in enumerate(ordered_deferred_autotune_sites):
+                site_id = str(site.get("site_id", f"site_{site_index}"))
+                site_name = str(site.get("name", ""))
+                default_choice_index = int(site.get("default_choice_index", 0))
+                default_kernel_name = str(
+                    site.get("default_kernel_name")
+                    or site.get("step_kernel_name")
+                    or "unknown_kernel"
+                )
+                dispatch_supported = bool(site.get("dispatch_supported", False))
+                dispatch_reason = str(site.get("dispatch_reason", ""))
+                site_choices = list(site.get("candidate_entries", []))
+                candidate_array_expr = "nullptr"
+                if site_choices:
+                    candidate_array_name = (
+                        f"kChipyardAutotuneSite{site_index}Candidates"
+                    )
+                    config_array_exprs: dict[int, tuple[int, str]] = {}
+                    for choice_offset, choice in enumerate(site_choices):
+                        config_entries = choice.get("config_entries", [])
+                        if not isinstance(config_entries, list) or not config_entries:
+                            config_array_exprs[choice_offset] = (0, "nullptr")
+                            continue
+                        config_array_name = (
+                            f"kChipyardAutotuneSite{site_index}Candidate"
+                            f"{choice_offset}Config"
+                        )
+                        runner_lines.extend(
+                            [
+                                "static const ChipyardAutotuneConfigEntry "
+                                f"{config_array_name}[] = {{",
+                                *[
+                                    "  {"
+                                    f"{self._cpp_string_literal(key)}, "
+                                    f"{self._cpp_string_literal(value)}"
+                                    "},"
+                                    for key, value in config_entries
+                                ],
+                                "};",
+                                "",
+                            ]
+                        )
+                        config_array_exprs[choice_offset] = (
+                            len(config_entries),
+                            config_array_name,
+                        )
+                    runner_lines.extend(
+                        [
+                            "static const ChipyardAutotuneCandidate "
+                            f"{candidate_array_name}[] = {{",
+                            *[
+                                "  {"
+                                f"static_cast<int32_t>({int(choice.get('candidate_index', -1))}), "
+                                f"{self._cpp_string_literal(choice.get('kernel_name', 'unknown_kernel'))}, "
+                                f"{self._cpp_string_literal(choice.get('raw_kernel_name', ''))}, "
+                                f"{self._cpp_string_literal(choice.get('normalized_kernel_name', ''))}, "
+                                f"static_cast<int32_t>({int(choice.get('kernel_index', -1))}), "
+                                f"static_cast<std::size_t>({config_array_exprs.get(choice_offset, (0, 'nullptr'))[0]}), "
+                                f"{config_array_exprs.get(choice_offset, (0, 'nullptr'))[1]}"
+                                "},"
+                                for choice_offset, choice in enumerate(site_choices)
+                            ],
+                            "};",
+                            "",
+                        ]
+                    )
+                    candidate_array_expr = candidate_array_name
+                autotune_site_entries.append(
+                    "  {"
+                    f"static_cast<std::size_t>({site_index}), "
+                    f"static_cast<int32_t>({default_choice_index}), "
+                    f"static_cast<int32_t>({1 if dispatch_supported else 0}), "
+                    f"{self._cpp_string_literal(site_id)}, "
+                    f"{self._cpp_string_literal(site_name)}, "
+                    f"{self._cpp_string_literal(dispatch_reason)}, "
+                    f"{self._cpp_string_literal(default_kernel_name)}, "
+                    f"static_cast<std::size_t>({len(site_choices)}), "
+                    f"{candidate_array_expr}, "
+                    f"static_cast<int32_t>({int(site.get('representative_launch_instance_index', -1))})"
+                    "},"
+                )
+            runner_lines.extend(
+                [
+                    "static const ChipyardAutotuneSitePlan kChipyardAutotuneSites[] = {",
+                    *autotune_site_entries,
+                    "};",
+                    "",
+                ]
+            )
+        else:
+            runner_lines.extend(
+                [
+                    "static const ChipyardAutotuneSitePlan* kChipyardAutotuneSites = nullptr;",
+                    "",
+                ]
+            )
+
+        if launch_instances:
+            launch_instance_entries: list[str] = []
+            for instance_index, launch_instance in enumerate(launch_instances):
+                tensor_expr = (
+                    f"kChipyardLaunchInstance{instance_index}TensorArgs"
+                    if launch_instance.get("tensor_plans")
+                    else "nullptr"
+                )
+                scalar_expr = (
+                    f"kChipyardLaunchInstance{instance_index}ScalarArgs"
+                    if launch_instance.get("scalar_plans")
+                    else "nullptr"
+                )
+                runtime_arg_expr = (
+                    f"kChipyardLaunchInstance{instance_index}RuntimeArgs"
+                    if launch_instance.get("runtime_args")
+                    else "nullptr"
+                )
+                launch_instance_entries.append(
+                    "  {"
+                    f"static_cast<int32_t>({int(launch_instance.get('autotune_site_index', -1))}), "
+                    f"static_cast<int32_t>({int(launch_instance.get('default_kernel_index', -1))}), "
+                    f"static_cast<int32_t>({int(launch_instance.get('signature_index', -1))}), "
+                    f"static_cast<int32_t>({1 if bool(launch_instance.get('supported', True)) else 0}), "
+                    f"\"{self._cpp_comment(launch_instance.get('error_reason', ''))}\", "
+                    f"static_cast<std::size_t>({len(launch_instance.get('runtime_args', []))}), "
+                    f"{runtime_arg_expr}, "
+                    f"static_cast<std::size_t>({len(launch_instance.get('tensor_plans', []))}), "
+                    f"{tensor_expr}, "
+                    f"static_cast<std::size_t>({len(launch_instance.get('scalar_plans', []))}), "
+                    f"{scalar_expr}, "
+                    f"&{launch_instance.get('grid_helper_name', f'grid_step_{instance_index}')}"
+                    "},"
+                )
+            runner_lines.extend(
+                [
+                    "static const ChipyardLaunchInstancePlan kChipyardLaunchInstances[] = {",
+                    *launch_instance_entries,
+                    "};",
+                    "",
+                ]
+            )
+        else:
+            runner_lines.extend(
+                [
+                    "static const ChipyardLaunchInstancePlan* kChipyardLaunchInstances = nullptr;",
+                    "",
+                ]
+            )
+
+        step_plan_entries: list[str] = []
+        for step in self.chipyard_plan:
+            step_index = int(step["index"])
+            step_kind = step.get("kind")
+            if step_kind == "alloc":
+                buffer_name = step.get("name")
+                buffer_index = buffer_index_map.get(buffer_name)
+                if buffer_index is None:
+                    continue
+                alias_source_name = self._resolve_chipyard_alias_name(buffer_name)
+                if str(alias_source_name) != str(buffer_name):
+                    continue
+                step_plan_entries.append(
+                    "  {ChipyardStepKind::Alloc, "
+                    f"static_cast<int32_t>({buffer_index}), "
+                    "static_cast<int32_t>(-1)},"
+                )
+            elif step_kind == "free":
+                buffer_name = step.get("name")
+                buffer_index = buffer_index_map.get(buffer_name)
+                if buffer_index is None:
+                    continue
+                buffer_entry = self.chipyard_buffers.get(str(buffer_name), {})
+                buffer_role = str(buffer_entry.get("role", "intermediate"))
+                if buffer_role in {"graph_input", "constant"}:
+                    continue
+                alias_source_name = self._resolve_chipyard_alias_name(buffer_name)
+                if str(alias_source_name) != str(buffer_name):
+                    continue
+                step_plan_entries.append(
+                    "  {ChipyardStepKind::Free, "
+                    f"static_cast<int32_t>({buffer_index}), "
+                    "static_cast<int32_t>(-1)},"
+                )
+            elif step_kind == "launch":
+                launch_instance_index = launch_instance_index_by_step.get(step_index, -1)
+                step_plan_entries.append(
+                    "  {ChipyardStepKind::Launch, "
+                    "static_cast<int32_t>(-1), "
+                    f"static_cast<int32_t>({launch_instance_index})"
+                    "},"
+                )
+
+        runner_lines.extend(
+            [
+                f"constexpr std::size_t kChipyardExecutableStepCount = {len(step_plan_entries)};",
+                "",
+            ]
+        )
+        if step_plan_entries:
+            runner_lines.extend(
+                [
+                    "static const ChipyardStepPlan kChipyardExecutableSteps[] = {",
+                    *step_plan_entries,
+                    "};",
+                    "",
+                ]
+            )
+        else:
+            runner_lines.extend(
+                [
+                    "static const ChipyardStepPlan* kChipyardExecutableSteps = nullptr;",
+                    "",
+                ]
+            )
+        return len(signature_types_by_index)
+
+    def _emit_chipyard_runner_execution_helpers(
+        self,
+        *,
+        runner_lines: list[str],
+        signature_dispatch_count: int,
+        execute_model_epilogue_lines: list[str],
+    ) -> None:
+        dispatch_cases = [
+            f"    case {signature_index}: return dispatch_signature_{signature_index}("
+            "state, instance, kernel_index, "
+            "static_cast<int32_t>(grid_0), "
+            "static_cast<int32_t>(grid_1), "
+            "static_cast<int32_t>(grid_2), total_cycles);"
+            for signature_index in range(signature_dispatch_count)
+        ]
+        helper_template = textwrap.dedent(
+            r"""
+            static const char* chipyard_safe_cstr(const char* value) {
+              return value != nullptr ? value : "";
+            }
+
+            static bool chipyard_starts_with(const char* value, const char* prefix) {
+              value = chipyard_safe_cstr(value);
+              prefix = chipyard_safe_cstr(prefix);
+              const std::size_t prefix_len = std::strlen(prefix);
+              return std::strncmp(value, prefix, prefix_len) == 0;
+            }
+
+            static std::string chipyard_normalized_kernel_name(const char* kernel_name) {
+              const char* name = chipyard_safe_cstr(kernel_name);
+              std::size_t normalized_length = std::strlen(name);
+              while (normalized_length > 0) {
+                const char tail = name[normalized_length - 1];
+                if (tail >= '0' && tail <= '9') {
+                  --normalized_length;
+                  continue;
+                }
+                if (tail == '_') {
+                  --normalized_length;
+                }
+                break;
+              }
+              return std::string(name, normalized_length);
+            }
+
+            static const ChipyardAutotuneCandidate* chipyard_find_autotune_candidate(
+                const ChipyardAutotuneSitePlan& site,
+                int32_t candidate_index) {
+              for (std::size_t candidate_offset = 0;
+                   candidate_offset < site.candidate_count;
+                   ++candidate_offset) {
+                const auto& candidate = site.candidates[candidate_offset];
+                if (candidate.candidate_index == candidate_index) {
+                  return &candidate;
+                }
+              }
+              return nullptr;
+            }
+
+            static const char* chipyard_autotune_kernel_name(
+                const ChipyardAutotuneSitePlan& site,
+                int32_t candidate_index) {
+              if (site.dispatch_supported == 0) {
+                return site.default_kernel_name;
+              }
+              const auto* candidate =
+                  chipyard_find_autotune_candidate(site, candidate_index);
+              if (candidate != nullptr) {
+                return candidate->kernel_name;
+              }
+              return site.default_kernel_name;
+            }
+
+            static const char* chipyard_autotune_raw_kernel_name(
+                const ChipyardAutotuneSitePlan& site,
+                int32_t candidate_index) {
+              const auto* candidate =
+                  chipyard_find_autotune_candidate(site, candidate_index);
+              if (candidate != nullptr && candidate->raw_kernel_name != nullptr &&
+                  candidate->raw_kernel_name[0] != '\0') {
+                return candidate->raw_kernel_name;
+              }
+              return site.default_kernel_name;
+            }
+
+            static bool chipyard_is_flex_attention_site(
+                const ChipyardAutotuneSitePlan& site,
+                const char* raw_kernel_name) {
+              return std::strcmp(chipyard_safe_cstr(site.site_name), "flex_attention") == 0 ||
+                  chipyard_starts_with(site.site_id, "flex_attention_") ||
+                  chipyard_starts_with(raw_kernel_name, "triton_flex_attention_chipyard_") ||
+                  chipyard_starts_with(
+                      site.default_kernel_name, "triton_flex_attention_chipyard_");
+            }
+
+            static std::string chipyard_semantic_group_name(
+                const ChipyardAutotuneSitePlan* site,
+                const ChipyardAutotuneCandidate* candidate,
+                const char* exact_kernel_name,
+                std::string* semantic_source,
+                std::string* normalized_kernel_name,
+                std::string* raw_kernel_name,
+                std::string* site_id) {
+              const std::string exact_normalized =
+                  chipyard_normalized_kernel_name(exact_kernel_name);
+              if (normalized_kernel_name != nullptr) {
+                *normalized_kernel_name = exact_normalized;
+              }
+              if (raw_kernel_name != nullptr) {
+                raw_kernel_name->clear();
+              }
+              if (site_id != nullptr) {
+                site_id->clear();
+              }
+              if (semantic_source != nullptr) {
+                *semantic_source = "normalized kernel_name";
+              }
+              if (site == nullptr) {
+                return exact_normalized;
+              }
+
+              const char* candidate_raw =
+                  candidate != nullptr ? candidate->raw_kernel_name : nullptr;
+              const char* candidate_normalized =
+                  candidate != nullptr ? candidate->normalized_kernel_name : nullptr;
+              if (raw_kernel_name != nullptr) {
+                *raw_kernel_name = chipyard_safe_cstr(candidate_raw);
+                if (raw_kernel_name->empty()) {
+                  *raw_kernel_name = chipyard_safe_cstr(site->default_kernel_name);
+                }
+              }
+              if (site_id != nullptr) {
+                *site_id = chipyard_safe_cstr(site->site_id);
+              }
+              if (candidate_normalized != nullptr && candidate_normalized[0] != '\0' &&
+                  normalized_kernel_name != nullptr) {
+                *normalized_kernel_name = candidate_normalized;
+              }
+
+              if (chipyard_is_flex_attention_site(*site, candidate_raw)) {
+                if (semantic_source != nullptr) {
+                  *semantic_source = "autotune site/raw";
+                }
+                return "flex_attention";
+              }
+
+              const char* normalized =
+                  candidate_normalized != nullptr && candidate_normalized[0] != '\0'
+                      ? candidate_normalized
+                      : exact_normalized.c_str();
+              if (std::strcmp(chipyard_safe_cstr(normalized), "triton_tem_fused") == 0 &&
+                  site->site_name != nullptr && site->site_name[0] != '\0') {
+                if (semantic_source != nullptr) {
+                  *semantic_source = "autotune site fallback";
+                }
+                return site->site_name;
+              }
+
+              if (semantic_source != nullptr) {
+                *semantic_source = "normalized kernel_name";
+              }
+              return normalized;
+            }
+
+            static void chipyard_close_log_files(RunnerState& state) {
+              if (state.model_log != nullptr) {
+                std::fclose(state.model_log);
+                state.model_log = nullptr;
+              }
+              if (state.autotune_log != nullptr) {
+                std::fclose(state.autotune_log);
+                state.autotune_log = nullptr;
+              }
+            }
+
+            static int32_t chipyard_candidate_kernel_index(
+                const ChipyardAutotuneSitePlan& site,
+                int32_t candidate_index,
+                int32_t fallback_kernel_index) {
+              if (site.dispatch_supported == 0) {
+                return fallback_kernel_index;
+              }
+              for (std::size_t candidate_offset = 0;
+                   candidate_offset < site.candidate_count;
+                   ++candidate_offset) {
+                const auto& candidate = site.candidates[candidate_offset];
+                if (candidate.candidate_index == candidate_index) {
+                  return candidate.kernel_index >= 0 ? candidate.kernel_index : fallback_kernel_index;
+                }
+              }
+              return fallback_kernel_index;
+            }
+
+            static int chipyard_resolve_grid(
+                RunnerState& state,
+                const ChipyardLaunchInstancePlan& instance,
+                int32_t candidate_index,
+                uint32_t* grid_0,
+                uint32_t* grid_1,
+                uint32_t* grid_2) {
+              if (instance.grid_fn == nullptr || grid_0 == nullptr || grid_1 == nullptr ||
+                  grid_2 == nullptr) {
+                return -1;
+              }
+              *grid_0 = 1;
+              *grid_1 = 1;
+              *grid_2 = 1;
+              return instance.grid_fn(state, candidate_index, grid_0, grid_1, grid_2);
+            }
+
+            template <typename T>
+            static std::uint64_t chipyard_scalar_key_bits_from_value(T value) {
+              std::uint64_t bits = 0;
+              std::memcpy(&bits, &value, sizeof(T));
+              return bits;
+            }
+
+            static int chipyard_scalar_arg_key_bits(
+                RunnerState& state,
+                const ChipyardScalarArgPlan& plan,
+                std::uint64_t* bits_out) {
+              if (bits_out == nullptr) {
+                return -1;
+              }
+              switch (plan.dtype) {
+                case ChipyardDType::I1: {
+                  bool value = false;
+                  if (chipyard_load_scalar_arg<bool>(state, plan, &value) != 0) return -1;
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::I8: {
+                  std::int8_t value = 0;
+                  if (chipyard_load_scalar_arg<std::int8_t>(state, plan, &value) != 0) {
+                    return -1;
+                  }
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::I16: {
+                  std::int16_t value = 0;
+                  if (chipyard_load_scalar_arg<std::int16_t>(state, plan, &value) != 0) {
+                    return -1;
+                  }
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::I32: {
+                  std::int32_t value = 0;
+                  if (chipyard_load_scalar_arg<std::int32_t>(state, plan, &value) != 0) {
+                    return -1;
+                  }
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::I64: {
+                  std::int64_t value = 0;
+                  if (chipyard_load_scalar_arg<std::int64_t>(state, plan, &value) != 0) {
+                    return -1;
+                  }
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::U1: {
+                  bool value = false;
+                  if (chipyard_load_scalar_arg<bool>(state, plan, &value) != 0) return -1;
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::U8: {
+                  std::uint8_t value = 0;
+                  if (chipyard_load_scalar_arg<std::uint8_t>(state, plan, &value) != 0) {
+                    return -1;
+                  }
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::U16: {
+                  std::uint16_t value = 0;
+                  if (chipyard_load_scalar_arg<std::uint16_t>(state, plan, &value) != 0) {
+                    return -1;
+                  }
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::U32: {
+                  std::uint32_t value = 0;
+                  if (chipyard_load_scalar_arg<std::uint32_t>(state, plan, &value) != 0) {
+                    return -1;
+                  }
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::U64: {
+                  std::uint64_t value = 0;
+                  if (chipyard_load_scalar_arg<std::uint64_t>(state, plan, &value) != 0) {
+                    return -1;
+                  }
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::FP16: {
+                  f16 value{};
+                  if (chipyard_load_scalar_arg<f16>(state, plan, &value) != 0) return -1;
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::BF16: {
+                  bf16 value{};
+                  if (chipyard_load_scalar_arg<bf16>(state, plan, &value) != 0) return -1;
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::FP32: {
+                  float value = 0.0f;
+                  if (chipyard_load_scalar_arg<float>(state, plan, &value) != 0) return -1;
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+                case ChipyardDType::FP64: {
+                  double value = 0.0;
+                  if (chipyard_load_scalar_arg<double>(state, plan, &value) != 0) return -1;
+                  *bits_out = chipyard_scalar_key_bits_from_value(value);
+                  return 0;
+                }
+              }
+              return -1;
+            }
+
+            static void chipyard_append_normalized_kernel_name_key(
+                std::string& key,
+                const char* kernel_name) {
+              key.append("K:");
+              if (kernel_name == nullptr) {
+                key.append("null|");
+                return;
+              }
+              std::size_t normalized_length = std::strlen(kernel_name);
+              while (normalized_length > 0) {
+                const char tail = kernel_name[normalized_length - 1];
+                if (tail >= '0' && tail <= '9') {
+                  --normalized_length;
+                  continue;
+                }
+                if (tail == '_') {
+                  --normalized_length;
+                }
+                break;
+              }
+              key.append(kernel_name, normalized_length);
+              key.push_back('|');
+            }
+
+            static void chipyard_append_tensor_arg_key(
+                std::string& key,
+                const ChipyardTensorArgPlan& plan) {
+              key.append("T:");
+              key.append(std::to_string(static_cast<int>(plan.source_kind)));
+              key.push_back(':');
+              key.append(std::to_string(static_cast<int>(plan.dtype)));
+              key.push_back(':');
+              key.append(std::to_string(plan.rank));
+              key.push_back(':');
+              for (int32_t dim = 0; dim < kChipyardMaxTensorRank; ++dim) {
+                key.append(std::to_string(plan.sizes[dim]));
+                key.push_back(',');
+              }
+              key.push_back(':');
+              for (int32_t dim = 0; dim < kChipyardMaxTensorRank; ++dim) {
+                key.append(std::to_string(plan.strides[dim]));
+                key.push_back(',');
+              }
+              key.push_back('|');
+            }
+
+            static void chipyard_append_scalar_arg_key(
+                std::string& key,
+                ChipyardDType dtype,
+                std::uint64_t bits) {
+              key.append("S:");
+              key.append(std::to_string(static_cast<int>(dtype)));
+              key.push_back(':');
+              key.append(std::to_string(bits));
+              key.push_back('|');
+            }
+
+            static int chipyard_build_autotune_cache_key(
+                std::string* key_out,
+                RunnerState& state,
+                const ChipyardAutotuneSitePlan& site,
+                const ChipyardLaunchInstancePlan& instance) {
+              if (key_out == nullptr || site.dispatch_supported == 0) {
+                return -1;
+              }
+
+              std::string key;
+              key.reserve(512);
+              key.append("sig=");
+              key.append(std::to_string(instance.signature_index));
+              key.push_back('|');
+              key.append("candidates=");
+              key.append(std::to_string(site.candidate_count));
+              key.push_back('|');
+              for (std::size_t candidate_offset = 0;
+                   candidate_offset < site.candidate_count;
+                   ++candidate_offset) {
+                const auto& candidate = site.candidates[candidate_offset];
+                uint32_t grid_0 = 1;
+                uint32_t grid_1 = 1;
+                uint32_t grid_2 = 1;
+                if (chipyard_resolve_grid(
+                        state,
+                        instance,
+                        candidate.candidate_index,
+                        &grid_0,
+                        &grid_1,
+                        &grid_2) != 0) {
+                  return -1;
+                }
+                key.append("C:");
+                key.append(std::to_string(candidate.candidate_index));
+                key.push_back(':');
+                chipyard_append_normalized_kernel_name_key(key, candidate.kernel_name);
+                key.append(std::to_string(grid_0));
+                key.push_back(',');
+                key.append(std::to_string(grid_1));
+                key.push_back(',');
+                key.append(std::to_string(grid_2));
+                key.push_back('|');
+              }
+              for (std::size_t arg_offset = 0;
+                   arg_offset < instance.runtime_arg_count;
+                   ++arg_offset) {
+                const auto& runtime_arg = instance.runtime_args[arg_offset];
+                if (runtime_arg.kind == ChipyardRuntimeArgKind::Tensor) {
+                  if (runtime_arg.plan_index < 0 ||
+                      static_cast<std::size_t>(runtime_arg.plan_index) >=
+                          instance.tensor_arg_count) {
+                    return -1;
+                  }
+                  chipyard_append_tensor_arg_key(
+                      key, instance.tensor_args[runtime_arg.plan_index]);
+                  continue;
+                }
+                if (runtime_arg.kind != ChipyardRuntimeArgKind::Scalar ||
+                    runtime_arg.plan_index < 0 ||
+                    static_cast<std::size_t>(runtime_arg.plan_index) >=
+                        instance.scalar_arg_count) {
+                  return -1;
+                }
+                const auto& scalar_plan = instance.scalar_args[runtime_arg.plan_index];
+                std::uint64_t scalar_bits = 0;
+                if (chipyard_scalar_arg_key_bits(state, scalar_plan, &scalar_bits) != 0) {
+                  return -1;
+                }
+                chipyard_append_scalar_arg_key(key, scalar_plan.dtype, scalar_bits);
+              }
+              *key_out = key;
+              return 0;
+            }
+
+            static int32_t chipyard_candidate_index_from_cache_entry(
+                RunnerState& state,
+                const ChipyardAutotuneSitePlan& site,
+                const ChipyardLaunchInstancePlan& instance,
+                const ChipyardAutotuneCacheEntry& cache_entry) {
+              if (site.dispatch_supported == 0) {
+                return -1;
+              }
+              for (std::size_t candidate_offset = 0;
+                   candidate_offset < site.candidate_count;
+                   ++candidate_offset) {
+                const auto& candidate = site.candidates[candidate_offset];
+                if (candidate.candidate_index != cache_entry.candidate_index) {
+                  continue;
+                }
+                uint32_t grid_0 = 1;
+                uint32_t grid_1 = 1;
+                uint32_t grid_2 = 1;
+                if (chipyard_resolve_grid(
+                        state,
+                        instance,
+                        candidate.candidate_index,
+                        &grid_0,
+                        &grid_1,
+                        &grid_2) != 0) {
+                  continue;
+                }
+                if (grid_0 == cache_entry.grid_0 &&
+                    grid_1 == cache_entry.grid_1 &&
+                    grid_2 == cache_entry.grid_2) {
+                  return candidate.candidate_index;
+                }
+              }
+              return -1;
+            }
+
+            struct ChipyardKernelCycleStat {
+              std::size_t step_index;
+              std::string semantic_group;
+              std::string semantic_source;
+              std::string normalized_kernel_name;
+              std::string exact_kernel_name;
+              std::string site_id;
+              std::string raw_kernel_name;
+              std::uint64_t total_cycles;
+              std::uint64_t min_cycles;
+              std::uint64_t max_cycles;
+              std::uint64_t samples;
+            };
+
+            struct ChipyardKernelGroupStat {
+              std::string semantic_group;
+              std::uint64_t total_cycles;
+              std::uint64_t min_cycles;
+              std::uint64_t max_cycles;
+              std::uint64_t samples;
+              std::uint64_t launch_count;
+              std::vector<std::string> semantic_sources;
+              std::vector<std::string> normalized_kernel_names;
+              std::vector<std::string> exact_kernel_names;
+              std::vector<std::string> site_ids;
+              std::vector<std::string> raw_kernel_names;
+            };
+
+            static const char* chipyard_kernel_symbol_name(int32_t kernel_index) {
+              if (kernel_index < 0 ||
+                  static_cast<std::size_t>(kernel_index) >= kChipyardKernelSymbolCount) {
+                return "";
+              }
+              return kChipyardKernelSymbols[kernel_index].kernel_name;
+            }
+
+            static void chipyard_add_unique_value(
+                std::vector<std::string>& values,
+                const std::string& value) {
+              if (value.empty()) {
+                return;
+              }
+              if (std::find(values.begin(), values.end(), value) == values.end()) {
+                values.push_back(value);
+              }
+            }
+
+            static void chipyard_record_kernel_cycles(
+                std::vector<ChipyardKernelCycleStat>* stats,
+                std::size_t step_index,
+                const ChipyardAutotuneSitePlan* site,
+                int32_t candidate_index,
+                const char* exact_kernel_name,
+                std::uint64_t cycles) {
+              if (stats == nullptr) {
+                return;
+              }
+              for (auto& stat : *stats) {
+                if (stat.step_index == step_index) {
+                  stat.total_cycles += cycles;
+                  if (cycles < stat.min_cycles) {
+                    stat.min_cycles = cycles;
+                  }
+                  if (cycles > stat.max_cycles) {
+                    stat.max_cycles = cycles;
+                  }
+                  ++stat.samples;
+                  return;
+                }
+              }
+              const ChipyardAutotuneCandidate* candidate =
+                  site != nullptr
+                      ? chipyard_find_autotune_candidate(*site, candidate_index)
+                      : nullptr;
+              std::string semantic_source;
+              std::string normalized_kernel_name;
+              std::string raw_kernel_name;
+              std::string site_id;
+              const std::string semantic_group = chipyard_semantic_group_name(
+                  site,
+                  candidate,
+                  exact_kernel_name,
+                  &semantic_source,
+                  &normalized_kernel_name,
+                  &raw_kernel_name,
+                  &site_id);
+              stats->push_back(ChipyardKernelCycleStat{
+                  step_index,
+                  semantic_group,
+                  semantic_source,
+                  normalized_kernel_name,
+                  chipyard_safe_cstr(exact_kernel_name),
+                  site_id,
+                  raw_kernel_name,
+                  cycles,
+                  cycles,
+                  cycles,
+                  static_cast<std::uint64_t>(1)});
+            }
+
+            static ChipyardKernelGroupStat* chipyard_find_kernel_group_stat(
+                std::vector<ChipyardKernelGroupStat>& groups,
+                const std::string& semantic_group) {
+              for (auto& group : groups) {
+                if (group.semantic_group == semantic_group) {
+                  return &group;
+                }
+              }
+              return nullptr;
+            }
+
+            static void chipyard_print_name_samples(
+                std::FILE* log,
+                const char* title,
+                const std::vector<std::string>& values) {
+              if (log == nullptr || values.empty()) {
+                return;
+              }
+              std::fprintf(log, "%s:\n", chipyard_safe_cstr(title));
+              const std::size_t sample_limit = values.size() < 3 ? values.size() : 3;
+              for (std::size_t index = 0; index < sample_limit; ++index) {
+                std::fprintf(log, "- %s\n", values[index].c_str());
+              }
+              if (values.size() > sample_limit) {
+                std::fprintf(log, "- ... +%zu more\n", values.size() - sample_limit);
+              }
+            }
+
+            static void chipyard_write_model_log(
+                std::FILE* log,
+                const std::vector<ChipyardKernelCycleStat>& stats,
+                std::uint64_t full_model_cycles_sum,
+                std::uint64_t full_model_cycles_min,
+                std::uint64_t full_model_cycles_max,
+                std::uint64_t full_model_cycles_samples,
+                std::uint64_t model_kernel_cycles_sum) {
+              if (log == nullptr) {
+                return;
+              }
+              const double full_model_avg_cycles =
+                  full_model_cycles_samples > 0
+                      ? (static_cast<double>(full_model_cycles_sum) /
+                         static_cast<double>(full_model_cycles_samples))
+                      : 0.0;
+              std::fprintf(log, "Model Launch Log\n\n");
+              std::fprintf(log, "Avg Model cycle: %.2f\n", full_model_avg_cycles);
+              std::fprintf(
+                  log,
+                  "Max Model cycle: %llu\n",
+                  static_cast<unsigned long long>(full_model_cycles_max));
+              std::fprintf(
+                  log,
+                  "Min Model cycle: %llu\n",
+                  static_cast<unsigned long long>(full_model_cycles_min));
+              std::fprintf(
+                  log,
+                  "Model samples: %llu\n\n",
+                  static_cast<unsigned long long>(full_model_cycles_samples));
+
+              std::vector<ChipyardKernelGroupStat> groups;
+              for (const auto& stat : stats) {
+                ChipyardKernelGroupStat* group =
+                    chipyard_find_kernel_group_stat(groups, stat.semantic_group);
+                if (group == nullptr) {
+                  groups.push_back(ChipyardKernelGroupStat{
+                      stat.semantic_group,
+                      static_cast<std::uint64_t>(0),
+                      static_cast<std::uint64_t>(0),
+                      static_cast<std::uint64_t>(0),
+                      static_cast<std::uint64_t>(0),
+                      static_cast<std::uint64_t>(0),
+                      {},
+                      {},
+                      {},
+                      {},
+                      {}});
+                  group = &groups.back();
+                }
+                group->total_cycles += stat.total_cycles;
+                if (group->samples == 0 || stat.min_cycles < group->min_cycles) {
+                  group->min_cycles = stat.min_cycles;
+                }
+                if (group->samples == 0 || stat.max_cycles > group->max_cycles) {
+                  group->max_cycles = stat.max_cycles;
+                }
+                group->samples += stat.samples;
+                ++group->launch_count;
+                chipyard_add_unique_value(group->semantic_sources, stat.semantic_source);
+                chipyard_add_unique_value(
+                    group->normalized_kernel_names, stat.normalized_kernel_name);
+                chipyard_add_unique_value(group->exact_kernel_names, stat.exact_kernel_name);
+                chipyard_add_unique_value(group->site_ids, stat.site_id);
+                chipyard_add_unique_value(group->raw_kernel_names, stat.raw_kernel_name);
+              }
+              std::sort(
+                  groups.begin(),
+                  groups.end(),
+                  [](const ChipyardKernelGroupStat& lhs,
+                     const ChipyardKernelGroupStat& rhs) {
+                    if (lhs.total_cycles != rhs.total_cycles) {
+                      return lhs.total_cycles > rhs.total_cycles;
+                    }
+                    return lhs.semantic_group < rhs.semantic_group;
+                  });
+
+              std::fprintf(log, "Top 10 Hot kernels\n\n");
+              const std::size_t top_count = groups.size() < 10 ? groups.size() : 10;
+              for (std::size_t group_index = 0; group_index < top_count; ++group_index) {
+                const auto& group = groups[group_index];
+                const double avg_cycles =
+                    group.samples > 0
+                        ? (static_cast<double>(group.total_cycles) /
+                           static_cast<double>(group.samples))
+                        : 0.0;
+                const double cycle_percent =
+                    model_kernel_cycles_sum > 0
+                        ? (100.0 * static_cast<double>(group.total_cycles) /
+                           static_cast<double>(model_kernel_cycles_sum))
+                        : 0.0;
+                std::fprintf(
+                    log,
+                    "%zu. %s\n",
+                    group_index + 1,
+                    group.semantic_group.c_str());
+                std::fprintf(
+                    log,
+                    "Launch count: %llu\n",
+                    static_cast<unsigned long long>(group.launch_count));
+                std::fprintf(
+                    log,
+                    "Samples: %llu\n",
+                    static_cast<unsigned long long>(group.samples));
+                std::fprintf(
+                    log,
+                    "Total launch cycle: %llu (%.2f%%)\n",
+                    static_cast<unsigned long long>(group.total_cycles),
+                    cycle_percent);
+                std::fprintf(log, "Avg launch cycle: %.2f\n", avg_cycles);
+                std::fprintf(
+                    log,
+                    "Min launch cycle: %llu\n",
+                    static_cast<unsigned long long>(group.min_cycles));
+                std::fprintf(
+                    log,
+                    "Max launch cycle: %llu\n",
+                    static_cast<unsigned long long>(group.max_cycles));
+                chipyard_print_name_samples(
+                    log, "Semantic source", group.semantic_sources);
+                chipyard_print_name_samples(
+                    log, "Normalized kernel names", group.normalized_kernel_names);
+                chipyard_print_name_samples(log, "Autotune sites", group.site_ids);
+                chipyard_print_name_samples(
+                    log, "Raw candidate kernel names", group.raw_kernel_names);
+                chipyard_print_name_samples(
+                    log, "Exact kernel names", group.exact_kernel_names);
+                std::fprintf(log, "\n");
+              }
+
+              std::fprintf(log, "All Kernel Cycle Stats (execution order)\n\n");
+              std::fprintf(log, "Count: %zu\n\n", stats.size());
+              for (std::size_t stat_index = 0; stat_index < stats.size(); ++stat_index) {
+                const auto& stat = stats[stat_index];
+                const double avg_cycles =
+                    stat.samples > 0
+                        ? (static_cast<double>(stat.total_cycles) /
+                           static_cast<double>(stat.samples))
+                        : 0.0;
+                std::fprintf(
+                    log,
+                    "%zu. %s\n",
+                    stat_index + 1,
+                    stat.exact_kernel_name.c_str());
+                std::fprintf(
+                    log,
+                    "Samples: %llu\n",
+                    static_cast<unsigned long long>(stat.samples));
+                std::fprintf(
+                    log,
+                    "Total launch cycle: %llu\n",
+                    static_cast<unsigned long long>(stat.total_cycles));
+                std::fprintf(log, "Avg launch cycle: %.2f\n", avg_cycles);
+                std::fprintf(
+                    log,
+                    "Min launch cycle: %llu\n",
+                    static_cast<unsigned long long>(stat.min_cycles));
+                std::fprintf(
+                    log,
+                    "Max launch cycle: %llu\n\n",
+                    static_cast<unsigned long long>(stat.max_cycles));
+              }
+            }
+
+            static void chipyard_log_autotune_candidate_cycles(
+                const RunnerState& state,
+                const ChipyardAutotuneSitePlan& site,
+                int32_t candidate_index,
+                uint32_t grid_0,
+                uint32_t grid_1,
+                uint32_t grid_2,
+                std::uint64_t cycles,
+                const char* source) {
+              std::FILE* log = state.autotune_log;
+              if (log == nullptr) {
+                return;
+              }
+              const auto* logged_candidate =
+                  chipyard_find_autotune_candidate(site, candidate_index);
+              std::fprintf(log, "Autotune Candidate\n");
+              std::fprintf(log, "Site: %zu\n", site.site_index);
+              std::fprintf(log, "Site name: %s\n", chipyard_safe_cstr(site.site_name));
+              std::fprintf(log, "Site id: %s\n", chipyard_safe_cstr(site.site_id));
+              std::fprintf(log, "Candidate: %d\n", static_cast<int>(candidate_index));
+              std::fprintf(
+                  log,
+                  "Kernel: %s\n",
+                  chipyard_safe_cstr(chipyard_autotune_kernel_name(site, candidate_index)));
+              std::fprintf(
+                  log,
+                  "Raw kernel: %s\n",
+                  chipyard_safe_cstr(chipyard_autotune_raw_kernel_name(site, candidate_index)));
+              if (logged_candidate != nullptr) {
+                std::fprintf(
+                    log,
+                    "Normalized kernel: %s\n",
+                    chipyard_safe_cstr(logged_candidate->normalized_kernel_name));
+              }
+              std::fprintf(
+                  log,
+                  "Grid: %u,%u,%u\n",
+                  static_cast<unsigned>(grid_0),
+                  static_cast<unsigned>(grid_1),
+                  static_cast<unsigned>(grid_2));
+              std::fprintf(
+                  log,
+                  "Cycles: %llu\n",
+                  static_cast<unsigned long long>(cycles));
+              std::fprintf(log, "Source: %s\n", chipyard_safe_cstr(source));
+              const std::size_t config_count =
+                  logged_candidate != nullptr ? logged_candidate->config_count : 0;
+              std::fprintf(log, "Config count: %zu\n", config_count);
+              if (logged_candidate != nullptr &&
+                  logged_candidate->config_entries != nullptr) {
+                for (std::size_t config_index = 0;
+                     config_index < logged_candidate->config_count;
+                     ++config_index) {
+                  const auto& config_entry =
+                      logged_candidate->config_entries[config_index];
+                  std::fprintf(
+                      log,
+                      "  %s=%s\n",
+                      chipyard_safe_cstr(config_entry.key),
+                      chipyard_safe_cstr(config_entry.value));
+                }
+              }
+              std::fprintf(log, "\n");
+            }
+
+            static void chipyard_log_autotune_site_result(
+                const RunnerState& state,
+                const ChipyardAutotuneSitePlan& site,
+                int32_t chosen_index,
+                std::uint64_t best_cycles,
+                const char* reason) {
+              std::FILE* log = state.autotune_log;
+              if (log == nullptr) {
+                return;
+              }
+              std::fprintf(log, "Autotune Site Result\n");
+              std::fprintf(log, "Site: %zu\n", site.site_index);
+              std::fprintf(log, "Site name: %s\n", chipyard_safe_cstr(site.site_name));
+              std::fprintf(log, "Site id: %s\n", chipyard_safe_cstr(site.site_id));
+              std::fprintf(
+                  log,
+                  "Dispatch supported: %d\n",
+                  static_cast<int>(site.dispatch_supported));
+              std::fprintf(log, "Best candidate: %d\n", static_cast<int>(chosen_index));
+              std::fprintf(
+                  log,
+                  "Best kernel: %s\n",
+                  chipyard_safe_cstr(chipyard_autotune_kernel_name(site, chosen_index)));
+              std::fprintf(
+                  log,
+                  "Best raw kernel: %s\n",
+                  chipyard_safe_cstr(chipyard_autotune_raw_kernel_name(site, chosen_index)));
+              std::fprintf(
+                  log,
+                  "Best cycles: %llu\n",
+                  static_cast<unsigned long long>(best_cycles));
+              if (reason != nullptr && reason[0] != '\0') {
+                std::fprintf(log, "Reason: %s\n", reason);
+              }
+              std::fprintf(log, "\n");
+            }
+
+            static int execute_launch_instance(
+                RunnerState& state,
+                const ChipyardLaunchInstancePlan& instance,
+                int32_t kernel_index,
+                int32_t grid_candidate_index,
+                std::uint64_t* total_cycles) {
+              if (instance.supported == 0) {
+                return -1;
+              }
+              if (instance.grid_fn == nullptr || instance.signature_index < 0) {
+                return -1;
+              }
+              uint32_t grid_0 = 1;
+              uint32_t grid_1 = 1;
+              uint32_t grid_2 = 1;
+              if (chipyard_resolve_grid(
+                      state,
+                      instance,
+                      grid_candidate_index,
+                      &grid_0,
+                      &grid_1,
+                      &grid_2) != 0) {
+                return -1;
+              }
+              if (grid_0 == 0 || grid_1 == 0 || grid_2 == 0) {
+                return 0;
+              }
+              switch (instance.signature_index) {
+            __DISPATCH_CASES__
+                default:
+                  return -1;
+              }
+            }
+
+            static int chipyard_autotune_site(
+                RunnerState& state,
+                const ChipyardAutotuneSitePlan& site,
+                std::uint64_t* autotune_cycles) {
+              int32_t chosen_index = site.default_choice_index;
+              bool have_best = false;
+              std::uint64_t best_cycles = 0;
+              if (site.representative_launch_instance_index < 0 ||
+                  static_cast<std::size_t>(site.representative_launch_instance_index) >=
+                      kChipyardLaunchInstanceCount) {
+                return -1;
+              }
+              const auto& instance =
+                  kChipyardLaunchInstances[site.representative_launch_instance_index];
+              if (site.dispatch_supported != 0) {
+                for (std::size_t candidate_offset = 0;
+                     candidate_offset < site.candidate_count;
+                     ++candidate_offset) {
+                  const auto& candidate = site.candidates[candidate_offset];
+                  const int32_t candidate_index = candidate.candidate_index;
+                  const int32_t kernel_index = chipyard_candidate_kernel_index(
+                      site, candidate_index, instance.default_kernel_index);
+                  std::uint64_t candidate_cycles = 0;
+                  if (execute_launch_instance(
+                          state,
+                          instance,
+                          kernel_index,
+                          candidate_index,
+                          &candidate_cycles) != 0) {
+                    return -1;
+                  }
+                  if (autotune_cycles != nullptr) {
+                    *autotune_cycles += candidate_cycles;
+                  }
+                  uint32_t grid_0 = 1;
+                  uint32_t grid_1 = 1;
+                  uint32_t grid_2 = 1;
+                  if (chipyard_resolve_grid(
+                          state,
+                          instance,
+                          candidate_index,
+                          &grid_0,
+                          &grid_1,
+                          &grid_2) == 0) {
+                    chipyard_log_autotune_candidate_cycles(
+                        state,
+                        site,
+                        candidate_index,
+                        grid_0,
+                        grid_1,
+                        grid_2,
+                        candidate_cycles,
+                        "measure");
+                  }
+                  if (!have_best || candidate_cycles < best_cycles) {
+                    chosen_index = candidate_index;
+                    best_cycles = candidate_cycles;
+                    have_best = true;
+                  }
+                }
+                if (!have_best) {
+                  return -1;
+                }
+                std::string autotune_cache_key;
+                if (chipyard_build_autotune_cache_key(
+                        &autotune_cache_key, state, site, instance) == 0) {
+                  auto& cache_entry = state.autotune_cache[autotune_cache_key];
+                  cache_entry.candidate_index = chosen_index;
+                  cache_entry.grid_0 = 1;
+                  cache_entry.grid_1 = 1;
+                  cache_entry.grid_2 = 1;
+                  cache_entry.best_cycles = best_cycles;
+                  if (chipyard_resolve_grid(
+                          state,
+                          instance,
+                          chosen_index,
+                          &cache_entry.grid_0,
+                          &cache_entry.grid_1,
+                          &cache_entry.grid_2) != 0) {
+                    state.autotune_cache.erase(autotune_cache_key);
+                  }
+                }
+              } else {
+                const int32_t kernel_index = chipyard_candidate_kernel_index(
+                    site, chosen_index, instance.default_kernel_index);
+                if (execute_launch_instance(
+                        state, instance, kernel_index, chosen_index, &best_cycles) != 0) {
+                  return -1;
+                }
+                if (autotune_cycles != nullptr) {
+                  *autotune_cycles += best_cycles;
+                }
+              }
+              if (site.site_index < state.best_kernel_indices.size()) {
+                state.best_kernel_indices[site.site_index] = chosen_index;
+              }
+              chipyard_log_autotune_site_result(
+                  state, site, chosen_index, best_cycles, site.dispatch_reason);
+              return 0;
+            }
+
+            static int execute_chipyard_step(
+                const ChipyardStepPlan& step,
+                std::size_t step_index,
+                RunnerState& state,
+                bool allow_autotune,
+                std::uint64_t* autotune_kernel_cycles,
+                std::uint64_t* model_kernel_cycles,
+                std::vector<ChipyardKernelCycleStat>* kernel_cycle_stats) {
+              auto& buffers = state.buffers;
+              switch (step.kind) {
+                case ChipyardStepKind::Alloc:
+                  return ensure_buffer_allocated(buffers, step.buffer_index);
+                case ChipyardStepKind::Free:
+                  if (step.buffer_index < 0) {
+                    return -1;
+                  }
+                  if (static_cast<std::size_t>(step.buffer_index) >= buffers.size()) {
+                    return -1;
+                  }
+                  std::free(buffers[step.buffer_index]);
+                  buffers[step.buffer_index] = nullptr;
+                  return 0;
+                case ChipyardStepKind::Launch: {
+                  if (step.launch_instance_index < 0 ||
+                      static_cast<std::size_t>(step.launch_instance_index) >=
+                          kChipyardLaunchInstanceCount) {
+                    return -1;
+                  }
+                  const auto& instance =
+                      kChipyardLaunchInstances[step.launch_instance_index];
+                  if (instance.autotune_site_index >= 0) {
+                    if (static_cast<std::size_t>(instance.autotune_site_index) >=
+                        kChipyardAutotuneSiteCount) {
+                      return -1;
+                    }
+                    const auto& site = kChipyardAutotuneSites[instance.autotune_site_index];
+                    std::string autotune_cache_key;
+                    int32_t candidate_index = site.default_choice_index;
+                    if (static_cast<std::size_t>(instance.autotune_site_index) <
+                        state.best_kernel_indices.size()) {
+                      candidate_index =
+                          state.best_kernel_indices[instance.autotune_site_index];
+                    }
+                    if (candidate_index < 0) {
+                      if (!allow_autotune) {
+                        candidate_index = site.default_choice_index;
+                      } else {
+                        if (chipyard_build_autotune_cache_key(
+                                &autotune_cache_key, state, site, instance) == 0) {
+                          auto cache_it = state.autotune_cache.find(autotune_cache_key);
+                          if (cache_it != state.autotune_cache.end()) {
+                            candidate_index = chipyard_candidate_index_from_cache_entry(
+                                state, site, instance, cache_it->second);
+                            if (candidate_index >= 0 &&
+                                static_cast<std::size_t>(instance.autotune_site_index) <
+                                    state.best_kernel_indices.size()) {
+                              state.best_kernel_indices[instance.autotune_site_index] =
+                                  candidate_index;
+                              chipyard_log_autotune_candidate_cycles(
+                                  state,
+                                  site,
+                                  candidate_index,
+                                  cache_it->second.grid_0,
+                                  cache_it->second.grid_1,
+                                  cache_it->second.grid_2,
+                                  cache_it->second.best_cycles,
+                                  "cache_hit");
+                              chipyard_log_autotune_site_result(
+                                  state,
+                                  site,
+                                  candidate_index,
+                                  cache_it->second.best_cycles,
+                                  "cache_hit");
+                            }
+                          }
+                        }
+                        if (candidate_index < 0) {
+                          return chipyard_autotune_site(
+                              state, site, autotune_kernel_cycles);
+                        }
+                      }
+                    }
+                    const int32_t kernel_index = chipyard_candidate_kernel_index(
+                        site, candidate_index, instance.default_kernel_index);
+                    const std::uint64_t cycle_start =
+                        model_kernel_cycles != nullptr ? *model_kernel_cycles : 0;
+                    const int launch_status = execute_launch_instance(
+                        state,
+                        instance,
+                        kernel_index,
+                        candidate_index,
+                        model_kernel_cycles);
+                    if (launch_status != 0) {
+                      return launch_status;
+                    }
+                    const std::uint64_t launch_cycles =
+                        model_kernel_cycles != nullptr
+                            ? (*model_kernel_cycles - cycle_start)
+                            : 0;
+                    chipyard_record_kernel_cycles(
+                        kernel_cycle_stats,
+                        step_index,
+                        &site,
+                        candidate_index,
+                        chipyard_autotune_kernel_name(site, candidate_index),
+                        launch_cycles);
+                    return 0;
+                  }
+                  const std::uint64_t cycle_start =
+                      model_kernel_cycles != nullptr ? *model_kernel_cycles : 0;
+                  const int launch_status = execute_launch_instance(
+                      state,
+                      instance,
+                      instance.default_kernel_index,
+                      static_cast<int32_t>(0),
+                      model_kernel_cycles);
+                  if (launch_status != 0) {
+                    return launch_status;
+                  }
+                  const std::uint64_t launch_cycles =
+                      model_kernel_cycles != nullptr
+                          ? (*model_kernel_cycles - cycle_start)
+                          : 0;
+                  chipyard_record_kernel_cycles(
+                      kernel_cycle_stats,
+                      step_index,
+                      nullptr,
+                      static_cast<int32_t>(0),
+                      chipyard_kernel_symbol_name(instance.default_kernel_index),
+                      launch_cycles);
+                  return 0;
+                }
+              }
+              return -1;
+            }
+
+            static void print_best_kernel_table(const RunnerState& state) {
+              std::FILE* log = state.autotune_log;
+              if (log == nullptr || kChipyardAutotuneSiteCount == 0) {
+                return;
+              }
+              std::fprintf(log, "Best Kernel Table\n");
+              std::fprintf(
+                  log,
+                  "Count: %zu\n",
+                  static_cast<std::size_t>(kChipyardAutotuneSiteCount));
+              for (std::size_t site_index = 0;
+                   site_index < kChipyardAutotuneSiteCount;
+                   ++site_index) {
+                const auto& site = kChipyardAutotuneSites[site_index];
+                int32_t chosen_index = site.default_choice_index;
+                if (site_index < state.best_kernel_indices.size() &&
+                    state.best_kernel_indices[site_index] >= 0) {
+                  chosen_index = state.best_kernel_indices[site_index];
+                }
+                std::fprintf(log, "Best Kernel\n");
+                std::fprintf(log, "Site: %zu\n", site_index);
+                std::fprintf(log, "Site name: %s\n", chipyard_safe_cstr(site.site_name));
+                std::fprintf(log, "Site id: %s\n", chipyard_safe_cstr(site.site_id));
+                std::fprintf(
+                    log,
+                    "Candidate count: %d\n",
+                    static_cast<int>(site.candidate_count));
+                std::fprintf(
+                    log,
+                    "Default candidate: %d\n",
+                    static_cast<int>(site.default_choice_index));
+                std::fprintf(log, "Candidate: %d\n", static_cast<int>(chosen_index));
+                std::fprintf(
+                    log,
+                    "Dispatch supported: %d\n",
+                    static_cast<int>(site.dispatch_supported));
+                std::fprintf(
+                    log,
+                    "Kernel: %s\n",
+                    chipyard_safe_cstr(chipyard_autotune_kernel_name(site, chosen_index)));
+                std::fprintf(
+                    log,
+                    "Raw kernel: %s\n\n",
+                    chipyard_safe_cstr(chipyard_autotune_raw_kernel_name(site, chosen_index)));
+              }
+              std::fprintf(log, "\n");
+            }
+
+            static int execute_model_steps(
+                RunnerState& state,
+                const char* outputs_path,
+                bool capture_outputs,
+                bool allow_autotune,
+                std::uint64_t* autotune_kernel_cycles,
+                std::uint64_t* model_kernel_cycles,
+                std::vector<ChipyardKernelCycleStat>* kernel_cycle_stats) {
+              for (std::size_t step_index = 0;
+                   step_index < kChipyardExecutableStepCount;
+                   ++step_index) {
+                if (execute_chipyard_step(
+                        kChipyardExecutableSteps[step_index],
+                        step_index,
+                        state,
+                        allow_autotune,
+                        autotune_kernel_cycles,
+                        model_kernel_cycles,
+                        kernel_cycle_stats) != 0) {
+                  return -1;
+                }
+              }
+            __EXECUTE_MODEL_EPILOGUE__
+              return 0;
+            }
+            """
+        ).strip().splitlines()
+        for line in helper_template:
+            if line == "__DISPATCH_CASES__":
+                runner_lines.extend(dispatch_cases)
+            elif line == "__EXECUTE_MODEL_EPILOGUE__":
+                runner_lines.extend(execute_model_epilogue_lines)
+            else:
+                runner_lines.append(line)
+
+    def _plan_chipyard_weights_blob(self) -> dict[str, Any]:
         weight_entries: list[dict[str, Any]] = []
+        planned_sources: list[dict[str, Any]] = []
         constant_sources: list[tuple[str, torch.Tensor]] = [
             (str(name), materialized)
             for name, data in sorted(V.graph.constants.items())
@@ -1320,448 +4485,223 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                     self._all_graph_input_names(),
                 )
             self.chipyard_weights_blob_path = None
+            self.chipyard_weights_manifest_path = None
+            return {
+                "entries": weight_entries,
+                "planned_sources": planned_sources,
+                "manifest": None,
+            }
+
+        resolved_sources: list[tuple[str, torch.Tensor]] = []
+        storage_use_counts: dict[tuple[int, int], int] = {}
+        for name, data in [*constant_sources, *lifted_sources]:
+            tensor = data.detach()
+            if tensor.device.type != "cpu":
+                tensor = tensor.cpu()
+            storage_key = self._tensor_storage_key(tensor)
+            storage_use_counts[storage_key] = storage_use_counts.get(storage_key, 0) + 1
+            resolved_sources.append((name, tensor))
+
+        offset = 0
+        manifest_entries: list[dict[str, Any]] = []
+        for name, tensor in resolved_sources:
+            storage_nbytes = int(tensor.untyped_storage().nbytes())
+            aligned_offset = self._align_up(offset)
+            itemsize = max(int(tensor.element_size()), 1)
+            required_storage_min, required_storage_max = self._tensor_required_storage_bounds(
+                tensor
+            )
+            required_nbytes = (
+                0
+                if tensor.numel() == 0
+                else max(required_storage_max - required_storage_min + 1, 0) * itemsize
+            )
+            packing_mode = "logical_span"
+            packed_storage_offset = required_storage_min
+            packed_nbytes = required_nbytes
+            if storage_use_counts.get(self._tensor_storage_key(tensor), 0) > 1:
+                packing_mode = "full_storage_alias"
+                packed_storage_offset = 0
+                packed_nbytes = storage_nbytes
+            elif (
+                packed_storage_offset < 0
+                or packed_nbytes < 0
+                or packed_storage_offset * itemsize + packed_nbytes > storage_nbytes
+            ):
+                packing_mode = "full_storage_fallback"
+                packed_storage_offset = 0
+                packed_nbytes = storage_nbytes
+
+            storage_offset = int(tensor.storage_offset())
+            layout_offset_hint = storage_offset - packed_storage_offset
+            entry = {
+                "name": name,
+                "offset": aligned_offset,
+                "nbytes": packed_nbytes,
+                "storage_offset": storage_offset,
+                "packed_storage_offset": packed_storage_offset,
+                "layout_offset_hint": layout_offset_hint,
+                "packing_mode": packing_mode,
+            }
+            weight_entries.append(entry)
+            manifest_entries.append(
+                {
+                    **entry,
+                    "dtype": str(tensor.dtype),
+                    "size": [int(value) for value in tensor.shape],
+                    "stride": [int(value) for value in tensor.stride()],
+                    "storage_nbytes": storage_nbytes,
+                    "required_nbytes": required_nbytes,
+                }
+            )
+            planned_sources.append(
+                {
+                    **entry,
+                    "tensor": tensor,
+                }
+            )
+            offset = aligned_offset + packed_nbytes
+
+            buffer_entry = self.chipyard_buffers.setdefault(name, {"name": name})
+            buffer_entry["role"] = "constant"
+            buffer_entry["is_output"] = False
+            buffer_entry["dtype"] = str(tensor.dtype)
+            buffer_entry["size"] = [str(value) for value in tensor.shape]
+            buffer_entry["size_hint"] = [int(value) for value in tensor.shape]
+            buffer_entry["stride"] = [str(value) for value in tensor.stride()]
+            buffer_entry["stride_hint"] = [int(value) for value in tensor.stride()]
+            buffer_entry["nbytes_hint"] = entry["nbytes"]
+            buffer_entry["weight_offset"] = entry["offset"]
+            buffer_entry["weight_nbytes"] = entry["nbytes"]
+            buffer_entry["layout_offset_hint"] = entry["layout_offset_hint"]
+
+        if not weight_entries:
+            self.chipyard_weights_blob_path = None
+            self.chipyard_weights_manifest_path = None
+            return {
+                "entries": [],
+                "planned_sources": [],
+                "manifest": None,
+            }
+
+        manifest_core = {
+            "format_version": 1,
+            "alignment": 64,
+            "total_bytes": offset,
+            "weights": manifest_entries,
+        }
+        manifest_key = "cweights_" + hashlib.sha256(
+            json.dumps(
+                manifest_core,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        weights_blob_path = self._named_or_keyed_chipyard_path(
+            "weights.bin",
+            key=manifest_key,
+            extension="bin",
+        )
+        weights_manifest_path = self._named_or_keyed_chipyard_path(
+            "weights.manifest.json",
+            key=f"{manifest_key}_manifest",
+            extension="json",
+        )
+        manifest = {
+            **manifest_core,
+            "weights_blob_path": weights_blob_path,
+            "weights_manifest_path": weights_manifest_path,
+        }
+        self.chipyard_weights_blob_path = weights_blob_path
+        self.chipyard_weights_manifest_path = weights_manifest_path
+        return {
+            "entries": weight_entries,
+            "planned_sources": planned_sources,
+            "manifest": manifest,
+        }
+
+    def _materialize_chipyard_weights_blob(
+        self,
+        weight_plan: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        weight_entries = list(weight_plan.get("entries", []))
+        manifest = weight_plan.get("manifest")
+        planned_sources = list(weight_plan.get("planned_sources", []))
+        if not weight_entries or not isinstance(manifest, dict):
+            self.chipyard_weights_blob_path = None
+            self.chipyard_weights_manifest_path = None
             return weight_entries
 
-        hasher = hashlib.sha256()
-        temp_path: Optional[str] = None
-        offset = 0
+        weights_blob_path = str(manifest.get("weights_blob_path", ""))
+        weights_manifest_path = str(manifest.get("weights_manifest_path", ""))
+        self.chipyard_weights_blob_path = weights_blob_path or None
+        self.chipyard_weights_manifest_path = weights_manifest_path or None
+
+        blob_temp_path: Optional[str] = None
+        manifest_temp_path: Optional[str] = None
         try:
             with tempfile.NamedTemporaryFile(
-                dir=chipyard_artifact_dir(), suffix=".weights.tmp", delete=False
+                dir=chipyard_artifact_dir(),
+                suffix=".weights.tmp",
+                delete=False,
             ) as blob_file:
-                temp_path = blob_file.name
-                for name, data in [*constant_sources, *lifted_sources]:
-                    tensor = data.detach()
-                    if tensor.device.type != "cpu":
-                        tensor = tensor.cpu()
-                    aligned_offset = self._align_up(offset)
-                    pad_bytes = aligned_offset - offset
-                    if pad_bytes:
-                        blob_file.write(b"\0" * pad_bytes)
-                        hasher.update(b"\0" * pad_bytes)
-                        offset = aligned_offset
-                    storage_bytes = bytes(tensor.untyped_storage())
-                    blob_file.write(storage_bytes)
+                blob_temp_path = blob_file.name
+                current_offset = 0
+                for planned_entry in planned_sources:
+                    entry_offset = int(planned_entry["offset"])
+                    pad_bytes = entry_offset - current_offset
+                    if pad_bytes > 0:
+                        self._stream_write_zeros(blob_file, pad_bytes)
+                        current_offset += pad_bytes
+                    entry_nbytes = int(planned_entry["nbytes"])
+                    if entry_nbytes > 0:
+                        tensor = planned_entry["tensor"]
+                        storage_ptr = int(tensor.untyped_storage().data_ptr())
+                        itemsize = max(int(tensor.element_size()), 1)
+                        storage_ptr += int(planned_entry["packed_storage_offset"]) * itemsize
+                        self._stream_write_tensor_bytes(
+                            blob_file,
+                            storage_ptr,
+                            entry_nbytes,
+                        )
+                        current_offset += entry_nbytes
+                if current_offset != int(manifest.get("total_bytes", current_offset)):
+                    raise RuntimeError(
+                        "Chipyard weights blob size mismatch while materializing "
+                        f"{weights_blob_path}: expected {manifest.get('total_bytes')}, "
+                        f"wrote {current_offset}"
+                    )
 
-                    hasher.update(name.encode("utf-8"))
-                    hasher.update(b"\0")
-                    hasher.update(storage_bytes)
+            with tempfile.NamedTemporaryFile(
+                dir=chipyard_artifact_dir(),
+                suffix=".weights_manifest.tmp",
+                mode="w",
+                encoding="utf-8",
+                delete=False,
+            ) as manifest_file:
+                manifest_temp_path = manifest_file.name
+                json.dump(manifest, manifest_file, separators=(",", ":"))
 
-                    entry = {
-                        "name": name,
-                        "offset": offset,
-                        "nbytes": len(storage_bytes),
-                        "storage_offset": int(tensor.storage_offset()),
-                    }
-                    weight_entries.append(entry)
-                    offset += len(storage_bytes)
-
-                    buffer_entry = self.chipyard_buffers.setdefault(name, {"name": name})
-                    buffer_entry["role"] = "constant"
-                    buffer_entry["is_output"] = False
-                    buffer_entry["dtype"] = str(tensor.dtype)
-                    buffer_entry["size"] = [str(value) for value in tensor.shape]
-                    buffer_entry["size_hint"] = [int(value) for value in tensor.shape]
-                    buffer_entry["stride"] = [str(value) for value in tensor.stride()]
-                    buffer_entry["stride_hint"] = [int(value) for value in tensor.stride()]
-                    buffer_entry["nbytes_hint"] = entry["nbytes"]
-                    buffer_entry["weight_offset"] = entry["offset"]
-                    buffer_entry["weight_nbytes"] = entry["nbytes"]
-                    buffer_entry["layout_offset_hint"] = entry["storage_offset"]
-
-            if not weight_entries:
-                self.chipyard_weights_blob_path = None
-                return []
-
-            key = "c" + base64.b32encode(hasher.digest())[:51].decode("utf-8").lower()
-            final_path = chipyard_named_path("weights.bin")
-            if final_path is None:
-                _basename, subdir, final_path = chipyard_get_path(key, "bin")
-                os.makedirs(subdir, exist_ok=True)
-                if not os.path.exists(final_path):
-                    assert temp_path is not None
-                    os.replace(temp_path, final_path)
-                    temp_path = None
-            else:
-                assert temp_path is not None
-                os.replace(temp_path, final_path)
-                temp_path = None
-            self.chipyard_weights_blob_path = final_path
+            if weights_blob_path:
+                os.makedirs(os.path.dirname(weights_blob_path), exist_ok=True)
+                assert blob_temp_path is not None
+                os.replace(blob_temp_path, weights_blob_path)
+                blob_temp_path = None
+            if weights_manifest_path:
+                os.makedirs(os.path.dirname(weights_manifest_path), exist_ok=True)
+                assert manifest_temp_path is not None
+                os.replace(manifest_temp_path, weights_manifest_path)
+                manifest_temp_path = None
+            output_code_log.info(
+                "Materialized Chipyard weights blob: %s",
+                weights_blob_path,
+            )
             return weight_entries
         finally:
-            if temp_path is not None and os.path.exists(temp_path):
-                os.unlink(temp_path)
-
-    @staticmethod
-    def _runtime_signature_items(
-        signature: Any,
-        signature_names: Any = None,
-    ) -> list[tuple[str, str]]:
-        if not isinstance(signature, dict):
-            return []
-        runtime_signature = {str(name): str(dtype) for name, dtype in signature.items()}
-        if not isinstance(signature_names, (list, tuple)):
-            return [
-                (name, dtype)
-                for name, dtype in runtime_signature.items()
-                if dtype != "constexpr"
-            ]
-
-        ordered_items: list[tuple[str, str]] = []
-        seen: set[str] = set()
-        for raw_name in signature_names:
-            name = str(raw_name)
-            dtype = runtime_signature.get(name)
-            if dtype is None or dtype == "constexpr" or name in seen:
-                continue
-            ordered_items.append((name, dtype))
-            seen.add(name)
-
-        for name, dtype in runtime_signature.items():
-            if dtype == "constexpr" or name in seen:
-                continue
-            ordered_items.append((name, dtype))
-        return ordered_items
-
-    def _kernel_grid_expr(self, kernel_info: dict[str, Any]) -> Any:
-        extra_launcher_args = self._extra_launcher_args(kernel_info)
-        if len(extra_launcher_args) >= 3 and not any(
-            str(arg).startswith("_grid_") for arg in extra_launcher_args[:3]
-        ):
-            return SimpleNamespace(
-                prefix=[],
-                x_grid=extra_launcher_args[0],
-                y_grid=extra_launcher_args[1],
-                z_grid=extra_launcher_args[2],
-            )
-        selected_launch = kernel_info.get("selected_launch", {})
-        if not isinstance(selected_launch, dict):
-            if len(extra_launcher_args) >= 3:
-                return SimpleNamespace(
-                    prefix=[],
-                    x_grid=extra_launcher_args[0],
-                    y_grid=extra_launcher_args[1],
-                    z_grid=extra_launcher_args[2],
-                )
-            return None
-        inductor_meta = selected_launch.get("inductor_meta")
-        config_dict = selected_launch.get("config_dict")
-        if not isinstance(config_dict, dict):
-            compiled_variants = kernel_info.get("compiled_variants", [])
-            if isinstance(compiled_variants, list):
-                for variant in compiled_variants:
-                    if not isinstance(variant, dict):
-                        continue
-                    variant_config = variant.get("config_dict")
-                    if isinstance(variant_config, dict):
-                        config_dict = variant_config
-                        break
-        if isinstance(inductor_meta, dict) and isinstance(config_dict, dict):
-            try:
-                from ..runtime import triton_heuristics
-
-                grid_type = str(inductor_meta.get("grid_type", ""))
-                grid_cls = getattr(triton_heuristics, grid_type, None)
-                if (
-                    isinstance(grid_cls, type)
-                    and issubclass(grid_cls, triton_heuristics.GridExpr)
-                ):
-                    grid = grid_cls(inductor_meta=inductor_meta, mode="cpp")
-                    grid.generate(dict(config_dict))
-                    return grid
-            except Exception:
-                pass
-
-        if len(extra_launcher_args) >= 3:
-            return SimpleNamespace(
-                prefix=[],
-                x_grid=extra_launcher_args[0],
-                y_grid=extra_launcher_args[1],
-                z_grid=extra_launcher_args[2],
-            )
-        if not isinstance(inductor_meta, dict) or not isinstance(config_dict, dict):
-            return None
-        try:
-            from ..runtime.triton_heuristics import GridExpr
-
-            return GridExpr.from_meta(inductor_meta, config_dict, mode="cpp")
-        except Exception:
-            return None
-
-    @staticmethod
-    def _concrete_grid_args(kernel_info: dict[str, Any]) -> Optional[list[str]]:
-        extra_launcher_args = ChipyardWrapperCodegen._extra_launcher_args(kernel_info)
-        if len(extra_launcher_args) < 3:
-            return None
-        grid_args = [str(arg) for arg in extra_launcher_args[:3]]
-        if any(arg.startswith("_grid_") for arg in grid_args):
-            return None
-        return grid_args
-
-    @staticmethod
-    def _extra_launcher_args(kernel_info: dict[str, Any]) -> list[str]:
-        extra_args = kernel_info.get("extra_args", ())
-        if isinstance(extra_args, (list, tuple)):
-            return [str(arg) for arg in extra_args]
-        selected_launch = kernel_info.get("selected_launch", {})
-        if not isinstance(selected_launch, dict):
-            return []
-        inductor_meta = selected_launch.get("inductor_meta")
-        if not isinstance(inductor_meta, dict):
-            return []
-        extra_args = inductor_meta.get("extra_launcher_args", ())
-        if not isinstance(extra_args, (list, tuple)):
-            return []
-        return [str(arg) for arg in extra_args]
-
-    @staticmethod
-    def _materialize_grid_placeholders(
-        grid_expr: Any,
-        step_arg_index_by_name: dict[str, int],
-        num_step_args: int,
-    ) -> Any:
-        if grid_expr is None:
-            return None
-
-        fallback_indices = {
-            "_grid_0": num_step_args - 3 if num_step_args >= 3 else None,
-            "_grid_1": num_step_args - 2 if num_step_args >= 2 else None,
-            "_grid_2": num_step_args - 1 if num_step_args >= 1 else None,
-        }
-
-        def resolve(value: Any) -> Any:
-            key = str(value)
-            arg_index = step_arg_index_by_name.get(key)
-            if arg_index is None:
-                arg_index = fallback_indices.get(key)
-            if arg_index is None:
-                return value
-            return f"arg{arg_index}"
-
-        return SimpleNamespace(
-            prefix=list(getattr(grid_expr, "prefix", [])),
-            x_grid=resolve(getattr(grid_expr, "x_grid", 1)),
-            y_grid=resolve(getattr(grid_expr, "y_grid", 1)),
-            z_grid=resolve(getattr(grid_expr, "z_grid", 1)),
-        )
-
-    @classmethod
-    def _kernel_decl_from_signature(cls, signature_items: list[tuple[str, str]]) -> str:
-        arg_decls: list[str] = []
-        for _name, signature_type in signature_items:
-            if signature_type.startswith("*"):
-                arg_decls.extend(["int64_t", "void*"])
-            else:
-                arg_decls.append(cls._cpp_scalar_type(signature_type))
-        arg_decls.extend(["int32_t"] * 6)
-        return ", ".join(arg_decls)
-
-    @classmethod
-    def _cpp_scalar_literal(cls, value: Any, signature_type: Optional[str]) -> str:
-        cpp_type = cls._cpp_scalar_type(signature_type)
-        if isinstance(value, bool):
-            raw_value = "1" if value else "0"
-        elif isinstance(value, int):
-            raw_value = str(value)
-        elif isinstance(value, float):
-            raw_value = repr(value)
-        else:
-            raw_value = "0"
-
-        if cpp_type in {"f16", "bf16"}:
-            return f"static_cast<{cpp_type}>({raw_value})"
-        return f"static_cast<{cpp_type}>({raw_value})"
-
-    def codegen_allocation(self, buffer: ir.Buffer):
-        prev_len = len(self.lines)
-        super().codegen_allocation(buffer)
-        if len(self.lines) != prev_len:
-            name = self._record_buffer_metadata(buffer, origin="allocation")
-            step: dict[str, Any] = {"name": name}
-            buffer_entry = self.chipyard_buffers.get(name or "")
-            if buffer_entry and "nbytes_hint" in buffer_entry:
-                step["nbytes_hint"] = buffer_entry["nbytes_hint"]
-            self._record_chipyard_step("alloc", **step)
-
-    def codegen_free(self, buffer):
-        prev_len = len(self.lines)
-        super().codegen_free(buffer)
-        if len(self.lines) != prev_len:
-            name = self._record_buffer_metadata(buffer, origin="free")
-            self._record_chipyard_step("free", name=name)
-
-    def codegen_inplace_reuse(self, input_buffer: ir.Buffer, output_buffer: ir.Buffer):
-        input_name = self._record_buffer_metadata(input_buffer, origin="reuse")
-        output_name = self._record_buffer_metadata(output_buffer, origin="reuse")
-        if (
-            input_name is not None
-            and output_name is not None
-            and input_name != output_name
-        ):
-            self.chipyard_buffers.setdefault(output_name, {"name": output_name})[
-                "alias_of"
-            ] = input_name
-        super().codegen_inplace_reuse(input_buffer, output_buffer)
-
-    def codegen_device_guard_enter(self, device_idx: int) -> None:
-        super().codegen_device_guard_enter(device_idx)
-        self._record_chipyard_step("device_guard_enter", device_idx=device_idx)
-
-    def codegen_device_guard_exit(self) -> None:
-        super().codegen_device_guard_exit()
-        self._record_chipyard_step("device_guard_exit")
-
-    def generate_kernel_call(
-        self,
-        kernel_name: str,
-        call_args,
-        *,
-        device=None,
-        triton=True,
-        arg_types=None,
-        raw_keys=None,
-        raw_args=None,
-        triton_meta=None,
-        original_fxnode_name=None,
-    ):
-        actual_device = device or V.graph.get_current_device_or_throw()
-        serialized_call_args = [self._serialize_launch_arg(arg) for arg in call_args]
-        chipyard_inplace_aliases: dict[str, str] = {}
-        if isinstance(triton_meta, dict):
-            raw_aliases = triton_meta.get("chipyard_inplace_aliases", {})
-            if isinstance(raw_aliases, dict):
-                chipyard_inplace_aliases = {
-                    str(name): str(alias_of)
-                    for name, alias_of in raw_aliases.items()
-                    if alias_of
-                }
-        if chipyard_inplace_aliases:
-            for serialized_arg in serialized_call_args:
-                if not isinstance(serialized_arg, dict):
-                    continue
-                if serialized_arg.get("kind") != "buffer":
-                    continue
-                name = str(serialized_arg.get("name", ""))
-                alias_of = chipyard_inplace_aliases.get(name)
-                if not alias_of or alias_of == name:
-                    continue
-                alias_buffer = (
-                    V.graph.try_get_buffer(alias_of)
-                    or V.graph.graph_inputs.get(alias_of)
-                    or V.graph.constants.get(alias_of)
-                )
-                if alias_buffer is not None:
-                    self._record_buffer_metadata(alias_buffer, origin="launch")
-                self.chipyard_buffers.setdefault(name, {"name": name})["alias_of"] = alias_of
-                serialized_arg["alias_of"] = alias_of
-        launch_entry: dict[str, Any] = {
-            "kernel_name": kernel_name,
-            "device_type": getattr(actual_device, "type", None),
-            "device_index": getattr(actual_device, "index", None),
-            "triton": triton,
-            "call_args": serialized_call_args,
-        }
-        if arg_types:
-            launch_entry["arg_types"] = [
-                getattr(arg_type, "__name__", str(arg_type)) for arg_type in arg_types
-            ]
-        if triton_meta:
-            launch_entry["triton_meta"] = self._summarize_triton_meta(triton_meta)
-        if kernel_name in self.chipyard_kernels:
-            kernel_path = self.chipyard_kernels[kernel_name].get("kernel_path")
-            if kernel_path is not None:
-                launch_entry["kernel_path"] = kernel_path
-        self._record_chipyard_step(
-            "launch",
-            **launch_entry,
-        )
-        super().generate_kernel_call(
-            kernel_name,
-            call_args,
-            device=device,
-            triton=triton,
-            arg_types=arg_types,
-            raw_keys=raw_keys,
-            raw_args=raw_args,
-            triton_meta=triton_meta,
-            original_fxnode_name=original_fxnode_name,
-        )
-
-    def generate_extern_kernel_alloc(self, node: ir.ExternKernelAlloc):
-        self._record_extern_kernel_alloc_step(node)
-        super().generate_extern_kernel_alloc(node)
-
-    def generate_fallback_kernel(self, node: ir.FallbackKernel) -> None:
-        self._record_extern_kernel_alloc_step(node)
-        super().generate_fallback_kernel(node)
-
-    def generate_extern_kernel_out(self, node: ir.ExternKernelOut) -> None:
-        kernel_name = str(
-            getattr(node, "python_kernel_name", None)
-            or getattr(node, "cpp_kernel_name", None)
-            or getattr(getattr(node, "op_overload", None), "name", lambda: "unknown")()
-        )
-        self._block_chipyard_runner(
-            f"unsupported extern out op for Chipyard runner: {kernel_name}"
-        )
-        super().generate_extern_kernel_out(node)
-
-    def define_kernel(
-        self,
-        kernel_name: str,
-        kernel_body: str,
-        metadata: Optional[str] = None,
-        gpu: bool = True,
-        cpp_definition: Optional[str] = None,
-    ):
-        kernel_entry = self.chipyard_kernels.setdefault(
-            kernel_name, {"kernel_name": kernel_name}
-        )
-        if metadata is not None:
-            kernel_entry["metadata"] = metadata
-            prefix = "# kernel path: "
-            for line in metadata.splitlines():
-                if line.startswith(prefix):
-                    kernel_entry["kernel_path"] = line[len(prefix) :].strip()
-                    break
-        super().define_kernel(
-            kernel_name,
-            kernel_body,
-            metadata=metadata,
-            gpu=gpu,
-            cpp_definition=cpp_definition,
-        )
-
-    def generate_and_run_autotune_block(self):
-        self.kernel_autotune_defs.splice(
-            """
-            async_compile.wait(globals())
-            del async_compile
-        """
-        )
-        scope = {}  # type: ignore[var-annotated]
-        if config.triton.autotune_at_compile_time and V.graph.autotuning_inputs:
-            scope = {
-                self.get_autotuning_input_name(idx): v  # type: ignore[attr-defined]
-                for idx, v in enumerate(V.graph.autotuning_inputs)
-            }
-        tuning_code = (
-            self.kernel_autotune_defs.getvalue()
-            + "\n"
-            + self.kernel_autotune_calls.getvalue()
-        )
-        if output_code_log.level == logging.DEBUG:
-            with tempfile.NamedTemporaryFile(
-                dir=cache_dir(), suffix=".py", delete=False
-            ) as f:
-                f.write(tuning_code.encode("utf-8"))
-                file_path = f.name
-            output_code_log.debug("Auto-tuning code written to %s", file_path)
-        try:
-            exec(tuning_code, scope)
-        except Exception as e:
-            raise RuntimeError(f"Failed to run autotuning code block: {e}") from e
-        self._chipyard_autotune_scope = scope
+            if blob_temp_path is not None and os.path.exists(blob_temp_path):
+                os.unlink(blob_temp_path)
+            if manifest_temp_path is not None and os.path.exists(manifest_temp_path):
+                os.unlink(manifest_temp_path)
 
     def _build_chipyard_model_spec(self, is_inference: bool) -> dict[str, Any]:
         if not self.chipyard_plan:
@@ -1787,9 +4727,9 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
             )
             return {}
 
-        self._finalize_avg_pool2d_buffer_metadata()
         self._finalize_kernel_artifacts()
-        weights = self._emit_chipyard_weights_blob()
+        weight_plan = self._plan_chipyard_weights_blob()
+        weights = list(weight_plan.get("entries", []))
         buffers = sorted(self.chipyard_buffers.values(), key=lambda item: item["name"])
         runtime_graph_input_names = self._runtime_graph_input_names()
         inputs: list[dict[str, Any]] = []
@@ -1846,7 +4786,9 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
             "deferred_autotune_sites": deferred_autotune_sites,
             "weights": weights,
             "weights_blob_path": self.chipyard_weights_blob_path,
+            "weights_manifest_path": self.chipyard_weights_manifest_path,
             "steps": self.chipyard_plan,
+            "_chipyard_weight_plan": weight_plan,
         }
 
     def _emit_chipyard_runner_artifacts(self, is_inference: bool) -> None:
@@ -1854,6 +4796,7 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
         if not model_spec:
             return
 
+        weight_plan = model_spec.pop("_chipyard_weight_plan", {})
         weights = model_spec["weights"]
         buffers = model_spec["buffers"]
         inputs = model_spec["inputs"]
@@ -1900,73 +4843,176 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
         ordered_deferred_autotune_sites: list[dict[str, Any]] = []
         deferred_autotune_site_index_by_id: dict[str, int] = {}
         deferred_autotune_site_index_by_step: dict[int, int] = {}
+        launch_instances: list[dict[str, Any]] = []
+        launch_instance_index_by_step: dict[int, int] = {}
         for step in self.chipyard_plan:
             if step.get("kind") != "launch":
                 continue
-            step_triton_meta = step.get("triton_meta", {})
-            if not isinstance(step_triton_meta, dict):
-                continue
-            site_id = str(step_triton_meta.get("chipyard_autotune_site_id", ""))
-            if not site_id:
-                continue
-            site_entry = deferred_autotune_site_map.get(site_id)
-            if site_entry is None:
-                continue
             step_index = int(step["index"])
-            site_index = deferred_autotune_site_index_by_id.get(site_id)
-            if site_index is None:
-                kernel_name = str(step.get("kernel_name", "unknown_kernel"))
-                signature_items = kernel_signature_map.get(kernel_name, [])
-                site_copy = dict(site_entry)
-                site_copy["step_index"] = step_index
-                site_copy["step_kernel_name"] = kernel_name
-                site_copy["signature_items"] = list(signature_items)
-                dispatch_reasons: list[str] = []
-                site_choices = site_copy.get("choices", [])
-                if not isinstance(site_choices, list) or not site_choices:
-                    dispatch_reasons.append("no candidate kernels recorded")
-                else:
-                    for choice in site_choices:
-                        if not isinstance(choice, dict):
-                            dispatch_reasons.append(
-                                "candidate metadata entry is not a dict"
-                            )
-                            continue
-                        choice_kernel_name = str(choice.get("kernel_name", ""))
-                        if not choice_kernel_name:
-                            dispatch_reasons.append(
-                                "candidate kernel metadata is missing kernel_name"
-                            )
-                            continue
-                        dispatch_kind = str(choice.get("dispatch_kind", ""))
-                        if (
-                            dispatch_kind != "full_wrapper_variant"
-                            and choice_kernel_name != kernel_name
-                        ):
-                            dispatch_reasons.append(
-                                "candidate kernel symbol differs from generated step kernel"
-                            )
-                            continue
-                        choice_signature_items = choice.get("signature_items", [])
-                        if (
-                            isinstance(choice_signature_items, list)
-                            and choice_signature_items
-                            and list(choice_signature_items) != list(signature_items)
-                        ):
-                            dispatch_reasons.append(
-                                "candidate runtime signature differs from generated step kernel"
-                            )
-                            continue
-                site_copy["dispatch_supported"] = not dispatch_reasons
-                site_copy["dispatch_reason"] = (
-                    "; ".join(dict.fromkeys(dispatch_reasons))
-                    if dispatch_reasons
-                    else ""
+            kernel_name = str(step.get("kernel_name", "unknown_kernel"))
+            kernel_info = kernel_map.get(kernel_name, {})
+            step_triton_meta = step.get("triton_meta", {})
+            step_signature_map: dict[str, str] = {}
+            step_signature_names: list[str] = []
+            if isinstance(step_triton_meta, dict):
+                raw_signature = step_triton_meta.get("signature")
+                if isinstance(raw_signature, dict):
+                    step_signature_map = {
+                        str(name): str(dtype) for name, dtype in raw_signature.items()
+                    }
+                raw_signature_names = step_triton_meta.get("signature_names")
+                if isinstance(raw_signature_names, (list, tuple)):
+                    step_signature_names = [
+                        str(name) for name in raw_signature_names
+                    ]
+                signature_items = self._runtime_signature_items(
+                    raw_signature,
+                    raw_signature_names,
                 )
-                ordered_deferred_autotune_sites.append(site_copy)
-                site_index = len(ordered_deferred_autotune_sites) - 1
-                deferred_autotune_site_index_by_id[site_id] = site_index
-            deferred_autotune_site_index_by_step[step_index] = site_index
+            else:
+                signature_items = []
+            if not signature_items:
+                signature_items = kernel_signature_map.get(kernel_name, [])
+            extra_launcher_args = self._extra_launcher_args(kernel_info)
+            if not step_signature_names and step_signature_map:
+                step_signature_names = list(step_signature_map.keys())
+            if not step_signature_names:
+                step_signature_names = [name for name, _ in signature_items]
+            step_arg_names = step_signature_names + extra_launcher_args
+            step_arg_types: list[Optional[str]] = [
+                step_signature_map.get(name) for name in step_signature_names
+            ] + [None] * len(extra_launcher_args)
+            step_args = step.get("call_args", [])
+            if not isinstance(step_args, list):
+                step_args = []
+            while len(step_arg_names) > len(step_args):
+                trailing_type = step_arg_types[-1] if step_arg_types else None
+                if trailing_type != "constexpr":
+                    break
+                step_arg_names.pop()
+                step_arg_types.pop()
+
+            site_id = ""
+            site_index: Optional[int] = None
+            if isinstance(step_triton_meta, dict):
+                site_id = str(step_triton_meta.get("chipyard_autotune_site_id", ""))
+            if site_id:
+                raw_site_entry = deferred_autotune_site_map.get(site_id)
+                if raw_site_entry is not None:
+                    site_index = deferred_autotune_site_index_by_id.get(site_id)
+                    if site_index is None:
+                        site_copy = dict(raw_site_entry)
+                        site_copy["representative_launch_instance_index"] = -1
+                        site_copy["dispatch_supported"] = False
+                        site_copy["dispatch_reason"] = ""
+                        ordered_deferred_autotune_sites.append(site_copy)
+                        site_index = len(ordered_deferred_autotune_sites) - 1
+                        deferred_autotune_site_index_by_id[site_id] = site_index
+                    deferred_autotune_site_index_by_step[step_index] = site_index
+
+            deferred_site_inputs: list[dict[str, Any]] = []
+            if site_index is not None:
+                raw_site_inputs = ordered_deferred_autotune_sites[site_index].get(
+                    "inputs", []
+                )
+                if isinstance(raw_site_inputs, list):
+                    deferred_site_inputs = [
+                        site_input
+                        for site_input in raw_site_inputs
+                        if isinstance(site_input, dict)
+                    ]
+
+            launch_instance = self._build_chipyard_launch_instance_plan(
+                step_index=step_index,
+                kernel_name=kernel_name,
+                kernel_info=kernel_info,
+                step_args=step_args,
+                step_arg_names=step_arg_names,
+                step_arg_types=step_arg_types,
+                signature_items=signature_items,
+                site_id=site_id,
+                buffer_index_map=buffer_index_map,
+                input_index_map=input_index_map,
+                weight_index_map=weight_index_map,
+                view_overrides_by_arg_index=self._chipyard_launch_view_overrides.get(
+                    step_index, {}
+                ),
+                deferred_site_inputs=deferred_site_inputs,
+            )
+            launch_instance["autotune_site_index"] = (
+                site_index if site_index is not None else -1
+            )
+            launch_instance["default_kernel_name"] = kernel_name
+            launch_instances.append(launch_instance)
+            launch_instance_index = len(launch_instances) - 1
+            launch_instance_index_by_step[step_index] = launch_instance_index
+            if site_index is not None:
+                site_entry = ordered_deferred_autotune_sites[site_index]
+                if int(site_entry.get("representative_launch_instance_index", -1)) < 0:
+                    site_entry["representative_launch_instance_index"] = (
+                        launch_instance_index
+                    )
+                    site_entry["step_kernel_name"] = kernel_name
+                    site_entry["signature_items"] = list(signature_items)
+
+        for site in ordered_deferred_autotune_sites:
+            dispatch_reasons: list[str] = []
+            representative_launch_instance_index = int(
+                site.get("representative_launch_instance_index", -1)
+            )
+            representative_instance: Optional[dict[str, Any]] = None
+            if 0 <= representative_launch_instance_index < len(launch_instances):
+                representative_instance = launch_instances[
+                    representative_launch_instance_index
+                ]
+            if representative_instance is None:
+                dispatch_reasons.append(
+                    "no representative launch instance recorded for autotune site"
+                )
+            elif not bool(representative_instance.get("supported", True)):
+                dispatch_reasons.append(
+                    str(
+                        representative_instance.get(
+                            "error_reason",
+                            "representative launch instance is unsupported",
+                        )
+                    )
+                )
+            site_signature_items = (
+                list(representative_instance.get("signature_items", []))
+                if isinstance(representative_instance, dict)
+                else []
+            )
+            site_choices = site.get("choices", [])
+            if not isinstance(site_choices, list) or not site_choices:
+                dispatch_reasons.append("no candidate kernels recorded")
+            else:
+                for choice in site_choices:
+                    if not isinstance(choice, dict):
+                        dispatch_reasons.append(
+                            "candidate metadata entry is not a dict"
+                        )
+                        continue
+                    choice_kernel_name = str(choice.get("kernel_name", ""))
+                    if not choice_kernel_name:
+                        dispatch_reasons.append(
+                            "candidate kernel metadata is missing kernel_name"
+                        )
+                        continue
+                    choice_signature_items = choice.get("signature_items", [])
+                    if (
+                        isinstance(choice_signature_items, list)
+                        and choice_signature_items
+                        and site_signature_items
+                        and list(choice_signature_items) != list(site_signature_items)
+                    ):
+                        dispatch_reasons.append(
+                            "candidate runtime signature differs from representative launch instance"
+                        )
+            site["dispatch_supported"] = not dispatch_reasons
+            site["dispatch_reason"] = (
+                "; ".join(dict.fromkeys(dispatch_reasons)) if dispatch_reasons else ""
+            )
 
         emit_runner_debug_comments = (
             os.environ.get("TORCHINDUCTOR_CHIPYARD_RUNNER_DEBUG_COMMENTS", "")
@@ -1988,7 +5034,14 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
             "#include <cstdint>",
             "#include <cstdlib>",
             "#include <cstdio>",
+            "#include <string>",
+            "#include <type_traits>",
+            "#include <unordered_map>",
             "#include <vector>",
+            "",
+            "#ifndef CHIPYARD_OMP_NUM_THREADS",
+            "#define CHIPYARD_OMP_NUM_THREADS 4",
+            "#endif",
             "",
             "namespace torch::inductor {",
             "",
@@ -2015,52 +5068,136 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
             "  std::size_t nbytes;",
             "};",
             "",
+            "struct RunnerOptions {",
+            "};",
+            "",
             f"constexpr std::size_t kChipyardPlannedSteps = {len(self.chipyard_plan)};",
             f"constexpr std::size_t kChipyardBufferCount = {len(buffers)};",
             f"constexpr std::size_t kChipyardInputCount = {len(inputs)};",
             f"constexpr std::size_t kChipyardOutputCount = {len(outputs)};",
             f"constexpr std::size_t kChipyardWeightCount = {len(weights)};",
+            f"constexpr std::size_t kChipyardLaunchInstanceCount = {len(launch_instances)};",
             f"constexpr std::size_t kChipyardAutotuneSiteCount = {len(ordered_deferred_autotune_sites)};",
             "constexpr int32_t kChipyardModelRepeatCount = 5;",
+            f"constexpr int32_t kChipyardMaxTensorRank = {CHIPYARD_MAX_TENSOR_RANK};",
             "using BufferTable = std::vector<void*>;",
+            "",
+            "struct ChipyardAutotuneCacheEntry {",
+            "  int32_t candidate_index;",
+            "  uint32_t grid_0;",
+            "  uint32_t grid_1;",
+            "  uint32_t grid_2;",
+            "  std::uint64_t best_cycles;",
+            "};",
             "",
             "struct RunnerState {",
             "  BufferTable buffers;",
             "  std::vector<std::uint8_t> input_blob;",
             "  std::vector<std::uint8_t> weight_blob;",
             "  std::vector<std::uint8_t> output_blob;",
+            "  RunnerOptions options;",
+            "  std::FILE* model_log;",
+            "  std::FILE* autotune_log;",
             "  std::vector<int32_t> best_kernel_indices;",
+            "  std::unordered_map<std::string, ChipyardAutotuneCacheEntry> autotune_cache;",
             "",
             "  RunnerState()",
             "      : buffers(kChipyardBufferCount, nullptr),",
+            "        options{},",
+            "        model_log(nullptr),",
+            "        autotune_log(nullptr),",
             "        best_kernel_indices(",
             "              kChipyardAutotuneSiteCount,",
             "              static_cast<int32_t>(-1)) {}",
             "};",
             "",
-            "using ChipyardLaunchStepFn =",
-            "    int (*)(RunnerState&, int32_t, std::uint64_t*);",
-            "using ChipyardExternStepFn =",
-            "    int (*)(RunnerState&, std::uint64_t*);",
+            "enum class ChipyardValueSourceKind : std::uint8_t {",
+            "  None,",
+            "  Buffer,",
+            "  InputBlob,",
+            "  WeightBlob,",
+            "  ImmediateScalar,",
+            "};",
+            "",
+            "enum class ChipyardRuntimeArgKind : std::uint8_t {",
+            "  Tensor,",
+            "  Scalar,",
+            "};",
+            "",
+            "enum class ChipyardDType : std::uint8_t {",
+            "  I1,",
+            "  I8,",
+            "  I16,",
+            "  I32,",
+            "  I64,",
+            "  U1,",
+            "  U8,",
+            "  U16,",
+            "  U32,",
+            "  U64,",
+            "  FP16,",
+            "  BF16,",
+            "  FP32,",
+            "  FP64,",
+            "};",
+            "",
+            "struct ChipyardTensorArgPlan {",
+            "  ChipyardValueSourceKind source_kind;",
+            "  int32_t source_index;",
+            "  int32_t offset_elems;",
+            "  int32_t rank;",
+            "  ChipyardDType dtype;",
+            "  int64_t sizes[kChipyardMaxTensorRank];",
+            "  int64_t strides[kChipyardMaxTensorRank];",
+            "};",
+            "",
+            "struct ChipyardScalarArgPlan {",
+            "  ChipyardValueSourceKind source_kind;",
+            "  int32_t source_index;",
+            "  int32_t offset_elems;",
+            "  ChipyardDType dtype;",
+            "  std::uint64_t immediate_bits;",
+            "  int32_t is_immediate;",
+            "};",
+            "",
+            "struct ChipyardRuntimeArgPlan {",
+            "  ChipyardRuntimeArgKind kind;",
+            "  int32_t plan_index;",
+            "};",
+            "",
+            "using ChipyardGridStepFn =",
+            "    int (*)(RunnerState&, int32_t, uint32_t*, uint32_t*, uint32_t*);",
             "",
             "enum class ChipyardStepKind : std::uint8_t {",
             "  Alloc,",
             "  Free,",
             "  Launch,",
-            "  AvgPool2d,",
             "};",
             "",
             "struct ChipyardStepPlan {",
             "  ChipyardStepKind kind;",
             "  int32_t buffer_index;",
-            "  int32_t autotune_site_index;",
-            "  ChipyardLaunchStepFn launch_fn;",
-            "  ChipyardExternStepFn extern_fn;",
+            "  int32_t launch_instance_index;",
+            "};",
+            "",
+            "struct ChipyardKernelSymbolPlan {",
+            "  const char* kernel_name;",
+            "  int32_t signature_index;",
+            "};",
+            "",
+            "struct ChipyardAutotuneConfigEntry {",
+            "  const char* key;",
+            "  const char* value;",
             "};",
             "",
             "struct ChipyardAutotuneCandidate {",
             "  int32_t candidate_index;",
             "  const char* kernel_name;",
+            "  const char* raw_kernel_name;",
+            "  const char* normalized_kernel_name;",
+            "  int32_t kernel_index;",
+            "  std::size_t config_count;",
+            "  const ChipyardAutotuneConfigEntry* config_entries;",
             "};",
             "",
             "struct ChipyardAutotuneSitePlan {",
@@ -2068,11 +5205,27 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
             "  int32_t default_choice_index;",
             "  int32_t dispatch_supported;",
             "  const char* site_id;",
+            "  const char* site_name;",
             "  const char* dispatch_reason;",
-            "  const char* step_kernel_name;",
+            "  const char* default_kernel_name;",
             "  std::size_t candidate_count;",
             "  const ChipyardAutotuneCandidate* candidates;",
-            "  ChipyardLaunchStepFn launch_fn;",
+            "  int32_t representative_launch_instance_index;",
+            "};",
+            "",
+            "struct ChipyardLaunchInstancePlan {",
+            "  int32_t autotune_site_index;",
+            "  int32_t default_kernel_index;",
+            "  int32_t signature_index;",
+            "  int32_t supported;",
+            "  const char* error_reason;",
+            "  std::size_t runtime_arg_count;",
+            "  const ChipyardRuntimeArgPlan* runtime_args;",
+            "  std::size_t tensor_arg_count;",
+            "  const ChipyardTensorArgPlan* tensor_args;",
+            "  std::size_t scalar_arg_count;",
+            "  const ChipyardScalarArgPlan* scalar_args;",
+            "  ChipyardGridStepFn grid_fn;",
             "};",
             "",
         ]
@@ -2139,10 +5292,8 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 ]
             )
 
-        total_weight_bytes = (
-            os.path.getsize(self.chipyard_weights_blob_path)
-            if weights and self.chipyard_weights_blob_path is not None
-            else 0
+        total_weight_bytes = int(
+            (weight_plan.get("manifest") or {}).get("total_bytes", 0)
         )
         if weights:
             runner_lines.extend(
@@ -2259,6 +5410,113 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 ]
             )
 
+        runner_lines.extend(
+            [
+                "static void* resolve_source_ptr(",
+                "    RunnerState& state,",
+                "    ChipyardValueSourceKind source_kind,",
+                "    int32_t source_index) {",
+                "  switch (source_kind) {",
+                "    case ChipyardValueSourceKind::Buffer:",
+                "      if (ensure_buffer_allocated(state.buffers, source_index) != 0) {",
+                "        return nullptr;",
+                "      }",
+                "      if (source_index < 0 ||",
+                "          static_cast<std::size_t>(source_index) >= state.buffers.size()) {",
+                "        return nullptr;",
+                "      }",
+                "      return state.buffers[source_index];",
+                "    case ChipyardValueSourceKind::InputBlob:",
+                "      if (source_index < 0 ||",
+                "          static_cast<std::size_t>(source_index) >= kChipyardInputCount) {",
+                "        return nullptr;",
+                "      }",
+                "      return state.input_blob.data() + kChipyardInputs[source_index].offset;",
+                "    case ChipyardValueSourceKind::WeightBlob:",
+                "      if (source_index < 0 ||",
+                "          static_cast<std::size_t>(source_index) >= kChipyardWeightCount) {",
+                "        return nullptr;",
+                "      }",
+                "      return state.weight_blob.data() + kChipyardWeights[source_index].offset;",
+                "    case ChipyardValueSourceKind::ImmediateScalar:",
+                "    case ChipyardValueSourceKind::None:",
+                "      return nullptr;",
+                "  }",
+                "  return nullptr;",
+                "}",
+                "",
+                "template <typename T>",
+                "static T chipyard_scalar_from_bits(std::uint64_t bits) {",
+                "  if constexpr (std::is_same_v<T, float>) {",
+                "    std::uint32_t raw = static_cast<std::uint32_t>(bits);",
+                "    T value;",
+                "    std::memcpy(&value, &raw, sizeof(T));",
+                "    return value;",
+                "  } else if constexpr (std::is_same_v<T, double>) {",
+                "    T value;",
+                "    std::memcpy(&value, &bits, sizeof(T));",
+                "    return value;",
+                "  } else if constexpr (std::is_same_v<T, f16> || std::is_same_v<T, bf16>) {",
+                "    std::uint16_t raw = static_cast<std::uint16_t>(bits);",
+                "    T value;",
+                "    std::memcpy(&value, &raw, sizeof(T));",
+                "    return value;",
+                "  } else {",
+                "    return static_cast<T>(bits);",
+                "  }",
+                "}",
+                "",
+                "template <typename T>",
+                "static int chipyard_load_scalar_arg(",
+                "    RunnerState& state,",
+                "    const ChipyardScalarArgPlan& plan,",
+                "    T* out) {",
+                "  if (out == nullptr) {",
+                "    return -1;",
+                "  }",
+                "  if (plan.is_immediate != 0) {",
+                "    *out = chipyard_scalar_from_bits<T>(plan.immediate_bits);",
+                "    return 0;",
+                "  }",
+                "  void* base_ptr = resolve_source_ptr(state, plan.source_kind, plan.source_index);",
+                "  if (base_ptr == nullptr) {",
+                "    return -1;",
+                "  }",
+                "  auto* typed_ptr = reinterpret_cast<const T*>(base_ptr);",
+                "  *out = typed_ptr[static_cast<int64_t>(plan.offset_elems)];",
+                "  return 0;",
+                "}",
+                "",
+                "template <typename T>",
+                "static int chipyard_make_tensor_arg(",
+                "    RunnerState& state,",
+                "    const ChipyardTensorArgPlan& plan,",
+                "    StridedMemRefType<T, kChipyardMaxTensorRank>* desc,",
+                "    UnrankedMemRefType<T>* out) {",
+                "  if (desc == nullptr || out == nullptr) {",
+                "    return -1;",
+                "  }",
+                "  void* base_ptr = resolve_source_ptr(state, plan.source_kind, plan.source_index);",
+                "  if (base_ptr == nullptr && plan.rank != 0) {",
+                "    return -1;",
+                "  }",
+                "  auto* typed_base = reinterpret_cast<T*>(base_ptr);",
+                "  *desc = StridedMemRefType<T, kChipyardMaxTensorRank>{};",
+                "  desc->basePtr = typed_base;",
+                "  desc->data = typed_base + static_cast<int64_t>(plan.offset_elems);",
+                "  desc->offset = 0;",
+                "  for (int32_t dim = 0; dim < kChipyardMaxTensorRank; ++dim) {",
+                "    desc->sizes[dim] = plan.sizes[dim];",
+                "    desc->strides[dim] = plan.strides[dim];",
+                "  }",
+                "  out->rank = static_cast<int64_t>(plan.rank);",
+                "  out->descriptor = desc;",
+                "  return 0;",
+                "}",
+                "",
+            ]
+        )
+
         declared_kernels: dict[str, list[tuple[str, str]]] = {}
         for kernel in kernels:
             kernel_name = str(kernel.get("kernel_name", ""))
@@ -2304,1236 +5562,20 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 ]
             )
 
-        for step in self.chipyard_plan:
-            if step.get("kind") != "avg_pool2d":
-                continue
-
-            step_index = int(step["index"])
-            kernel_name = str(step.get("kernel_name", "torch.ops.aten.avg_pool2d.default"))
-            step_args = step.get("call_args", [])
-            output_name = str(step.get("output_name", ""))
-            kernel_size = step.get("kernel_size", [1, 1])
-            stride = step.get("stride", [1, 1])
-            padding = step.get("padding", [0, 0])
-            ceil_mode = bool(step.get("ceil_mode", False))
-            count_include_pad = bool(step.get("count_include_pad", True))
-            divisor_override = step.get("divisor_override")
-            if (
-                not isinstance(step_args, list)
-                or len(step_args) != 1
-                or not isinstance(step_args[0], dict)
-            ):
-                runner_lines.extend(
-                    [
-                        "static int "
-                        f"avg_pool2d_step_{step_index}("
-                        "RunnerState& state, "
-                        "std::uint64_t* total_cycles) {",
-                        "  (void)state;",
-                        "  (void)total_cycles;",
-                        "  return -1;",
-                        "}",
-                        "",
-                    ]
-                )
-                continue
-
-            input_arg = step_args[0]
-            input_kind = str(input_arg.get("kind", "unknown"))
-            input_name = str(input_arg.get("name", ""))
-            input_source_name = self._resolve_chipyard_alias_name(
-                input_arg.get("alias_of", input_name)
-            )
-            output_source_name = self._resolve_chipyard_alias_name(output_name)
-            input_buffer_entry = self.chipyard_buffers.get(input_name) or self.chipyard_buffers.get(
-                input_source_name
-            )
-            output_buffer_entry = self.chipyard_buffers.get(output_name) or self.chipyard_buffers.get(
-                output_source_name
-            )
-            input_size = (
-                input_buffer_entry.get("size_hint", [])
-                if isinstance(input_buffer_entry, dict)
-                else []
-            )
-            input_stride = (
-                input_buffer_entry.get("stride_hint", [])
-                if isinstance(input_buffer_entry, dict)
-                else []
-            )
-            output_size = (
-                output_buffer_entry.get("size_hint", [])
-                if isinstance(output_buffer_entry, dict)
-                else []
-            )
-            output_stride = (
-                output_buffer_entry.get("stride_hint", [])
-                if isinstance(output_buffer_entry, dict)
-                else []
-            )
-            output_buffer_index = buffer_index_map.get(output_source_name)
-            input_bind_lines: list[str] = []
-            input_pointer_expr: Optional[str] = None
-            if input_kind == "graph_input":
-                input_index = input_index_map.get(input_source_name)
-                if input_index is not None:
-                    if emit_runner_debug_comments:
-                        input_bind_lines.append(
-                            "  // input: graph_input "
-                            f"{self._cpp_comment(input_source_name)} -> input_blob + "
-                            f"kChipyardInputs[{input_index}].offset"
-                        )
-                    input_pointer_expr = (
-                        f"input_blob.data() + kChipyardInputs[{input_index}].offset"
-                    )
-            elif input_kind == "constant":
-                weight_index = weight_index_map.get(input_source_name)
-                if weight_index is not None:
-                    if emit_runner_debug_comments:
-                        input_bind_lines.append(
-                            "  // input: constant "
-                            f"{self._cpp_comment(input_source_name)} -> weight_blob + "
-                            f"kChipyardWeights[{weight_index}].offset"
-                        )
-                    input_pointer_expr = (
-                        f"weight_blob.data() + kChipyardWeights[{weight_index}].offset"
-                    )
-            elif input_kind == "buffer":
-                input_buffer_index = buffer_index_map.get(input_source_name)
-                if input_buffer_index is not None:
-                    if emit_runner_debug_comments:
-                        input_bind_lines.append(
-                            "  // input: buffer "
-                            f"{self._cpp_comment(input_source_name)} -> "
-                            f"buffers[{input_buffer_index}]"
-                        )
-                    input_bind_lines.append(
-                        "  if (ensure_buffer_allocated("
-                        f"buffers, static_cast<int32_t>({input_buffer_index})) != 0) return -1;"
-                    )
-                    input_pointer_expr = f"buffers[{input_buffer_index}]"
-
-            if (
-                input_pointer_expr is None
-                or not isinstance(input_size, list)
-                or not isinstance(input_stride, list)
-                or not isinstance(output_size, list)
-                or not isinstance(output_stride, list)
-                or len(input_size) != 4
-                or len(input_stride) != 4
-                or len(output_size) != 4
-                or len(output_stride) != 4
-                or output_buffer_index is None
-            ):
-                runner_lines.extend(
-                    [
-                        "static int "
-                        f"avg_pool2d_step_{step_index}("
-                        "RunnerState& state, "
-                        "std::uint64_t* total_cycles) {",
-                        "  (void)state;",
-                        "  (void)total_cycles;",
-                        "  return -1;",
-                        "}",
-                        "",
-                    ]
-                )
-                continue
-
-            input_offset = int((input_buffer_entry or {}).get("layout_offset_hint", 0))
-            output_offset = int((output_buffer_entry or {}).get("layout_offset_hint", 0))
-            divisor_override_expr = (
-                str(int(divisor_override)) if divisor_override is not None else "0"
-            )
-            has_divisor_override = divisor_override is not None
-            avg_pool_step_lines = [
-                "static int "
-                f"avg_pool2d_step_{step_index}("
-                "RunnerState& state, "
-                "std::uint64_t* total_cycles) {",
-                "  auto& buffers = state.buffers;",
-                "  auto& input_blob = state.input_blob;",
-                "  auto& weight_blob = state.weight_blob;",
-                "  (void)total_cycles;",
-            ]
-            if emit_runner_debug_comments:
-                avg_pool_step_lines.append(
-                    f"  // extern op: {self._cpp_comment(kernel_name)}"
-                )
-            avg_pool_step_lines.extend(
-                [
-                    *input_bind_lines,
-                    "  if (ensure_buffer_allocated("
-                    f"buffers, static_cast<int32_t>({output_buffer_index})) != 0) return -1;",
-                    f"  auto* input_ptr = reinterpret_cast<const float*>({input_pointer_expr}) + "
-                    f"static_cast<int64_t>({input_offset});",
-                    f"  auto* output_ptr = reinterpret_cast<float*>(buffers[{output_buffer_index}]) + "
-                    f"static_cast<int64_t>({output_offset});",
-                    f"  constexpr int64_t kernel_h = {int(kernel_size[0])};",
-                    f"  constexpr int64_t kernel_w = {int(kernel_size[1])};",
-                    f"  constexpr int64_t stride_h = {int(stride[0])};",
-                    f"  constexpr int64_t stride_w = {int(stride[1])};",
-                    f"  constexpr int64_t pad_h = {int(padding[0])};",
-                    f"  constexpr int64_t pad_w = {int(padding[1])};",
-                    f"  constexpr bool ceil_mode = {self._cpp_bool(ceil_mode)};",
-                    f"  constexpr bool count_include_pad = {self._cpp_bool(count_include_pad)};",
-                    f"  const bool has_divisor_override = {self._cpp_bool(has_divisor_override)};",
-                    f"  const int64_t divisor_override = static_cast<int64_t>({divisor_override_expr});",
-                    f"  const int64_t in_n = static_cast<int64_t>({int(input_size[0])});",
-                    f"  const int64_t in_c = static_cast<int64_t>({int(input_size[1])});",
-                    f"  const int64_t in_h = static_cast<int64_t>({int(input_size[2])});",
-                    f"  const int64_t in_w = static_cast<int64_t>({int(input_size[3])});",
-                    f"  const int64_t out_n = static_cast<int64_t>({int(output_size[0])});",
-                    f"  const int64_t out_c = static_cast<int64_t>({int(output_size[1])});",
-                    f"  const int64_t out_h = static_cast<int64_t>({int(output_size[2])});",
-                    f"  const int64_t out_w = static_cast<int64_t>({int(output_size[3])});",
-                    f"  const int64_t in_stride_0 = static_cast<int64_t>({int(input_stride[0])});",
-                    f"  const int64_t in_stride_1 = static_cast<int64_t>({int(input_stride[1])});",
-                    f"  const int64_t in_stride_2 = static_cast<int64_t>({int(input_stride[2])});",
-                    f"  const int64_t in_stride_3 = static_cast<int64_t>({int(input_stride[3])});",
-                    f"  const int64_t out_stride_0 = static_cast<int64_t>({int(output_stride[0])});",
-                    f"  const int64_t out_stride_1 = static_cast<int64_t>({int(output_stride[1])});",
-                    f"  const int64_t out_stride_2 = static_cast<int64_t>({int(output_stride[2])});",
-                    f"  const int64_t out_stride_3 = static_cast<int64_t>({int(output_stride[3])});",
-                    "  (void)ceil_mode;",
-                    "  for (int64_t n = 0; n < out_n; ++n) {",
-                    "    for (int64_t c = 0; c < out_c; ++c) {",
-                    "      for (int64_t oh = 0; oh < out_h; ++oh) {",
-                    "        const int64_t hstart = oh * stride_h - pad_h;",
-                    "        const int64_t hend = std::min(hstart + kernel_h, in_h);",
-                    "        const int64_t hbegin = std::max<int64_t>(hstart, 0);",
-                    "        for (int64_t ow = 0; ow < out_w; ++ow) {",
-                    "          const int64_t wstart = ow * stride_w - pad_w;",
-                    "          const int64_t wend = std::min(wstart + kernel_w, in_w);",
-                    "          const int64_t wbegin = std::max<int64_t>(wstart, 0);",
-                    "          float acc = 0.0f;",
-                    "          for (int64_t ih = hbegin; ih < hend; ++ih) {",
-                    "            for (int64_t iw = wbegin; iw < wend; ++iw) {",
-                    "              const int64_t input_index = "
-                    "n * in_stride_0 + c * in_stride_1 + ih * in_stride_2 + iw * in_stride_3;",
-                    "              acc += input_ptr[input_index];",
-                    "            }",
-                    "          }",
-                    "          int64_t pool_size = 0;",
-                    "          if (has_divisor_override) {",
-                    "            pool_size = divisor_override;",
-                    "          } else if (count_include_pad) {",
-                    "            pool_size = kernel_h * kernel_w;",
-                    "          } else {",
-                    "            pool_size = std::max<int64_t>(hend - hbegin, 0) * "
-                    "std::max<int64_t>(wend - wbegin, 0);",
-                    "          }",
-                    "          const int64_t output_index = "
-                    "n * out_stride_0 + c * out_stride_1 + oh * out_stride_2 + ow * out_stride_3;",
-                    "          output_ptr[output_index] = "
-                    "pool_size > 0 ? acc / static_cast<float>(pool_size) : 0.0f;",
-                    "        }",
-                    "      }",
-                    "    }",
-                    "  }",
-                    "  return 0;",
-                    "}",
-                    "",
-                ]
-            )
-            runner_lines.extend(avg_pool_step_lines)
-
-        for step in self.chipyard_plan:
-            if step.get("kind") != "launch":
-                continue
-
-            step_index = int(step["index"])
-            kernel_name = step.get("kernel_name", "unknown_kernel")
-            kernel_info = kernel_map.get(kernel_name, {})
-            step_triton_meta = step.get("triton_meta", {})
-            step_signature_map: dict[str, str] = {}
-            step_signature_names: list[str] = []
-            if isinstance(step_triton_meta, dict):
-                raw_signature = step_triton_meta.get("signature")
-                if isinstance(raw_signature, dict):
-                    step_signature_map = {
-                        str(name): str(dtype) for name, dtype in raw_signature.items()
-                    }
-                raw_signature_names = step_triton_meta.get("signature_names")
-                if isinstance(raw_signature_names, (list, tuple)):
-                    step_signature_names = [
-                        str(name) for name in raw_signature_names
-                    ]
-                signature_items = self._runtime_signature_items(
-                    raw_signature,
-                    raw_signature_names,
-                )
-            else:
-                signature_items = []
-            step_autotune_site_id = ""
-            step_autotune_site_index: Optional[int] = None
-            step_autotune_site: Optional[dict[str, Any]] = None
-            if isinstance(step_triton_meta, dict):
-                step_autotune_site_id = str(
-                    step_triton_meta.get("chipyard_autotune_site_id", "")
-                )
-                if step_autotune_site_id:
-                    step_autotune_site_index = (
-                        deferred_autotune_site_index_by_id.get(step_autotune_site_id)
-                    )
-                    if step_autotune_site_index is not None:
-                        step_autotune_site = ordered_deferred_autotune_sites[
-                            step_autotune_site_index
-                        ]
-            if not signature_items:
-                signature_items = kernel_signature_map.get(kernel_name, [])
-            extra_launcher_args = self._extra_launcher_args(kernel_info)
-            if not step_signature_names and step_signature_map:
-                step_signature_names = list(step_signature_map.keys())
-            if not step_signature_names:
-                step_signature_names = [name for name, _ in signature_items]
-            step_arg_names = step_signature_names + extra_launcher_args
-            step_arg_types: list[Optional[str]] = [
-                step_signature_map.get(name) for name in step_signature_names
-            ] + [None] * len(extra_launcher_args)
-            runner_lines.extend(
-                [
-                    "static int "
-                    f"launch_step_{step_index}("
-                    "RunnerState& state, "
-                    "int32_t candidate_index, "
-                    "std::uint64_t* total_cycles) {",
-                    "  auto& buffers = state.buffers;",
-                    "  auto& input_blob = state.input_blob;",
-                    "  auto& weight_blob = state.weight_blob;",
-                ]
-            )
-            if step_autotune_site is None:
-                runner_lines.append("  (void)candidate_index;")
-            if emit_runner_debug_comments:
-                runner_lines.append(
-                    f"  // kernel_name: {self._cpp_comment(kernel_name)}"
-                )
-                kernel_path = kernel_info.get("kernel_path")
-                if kernel_path is not None:
-                    runner_lines.append(
-                        f"  // kernel_path: {self._cpp_comment(kernel_path)}"
-                    )
-                for variant in kernel_info.get("compiled_variants", []):
-                    metadata_group = variant.get("metadata_group", {})
-                    if not isinstance(metadata_group, dict):
-                        continue
-                    for artifact_name, artifact_path in sorted(metadata_group.items()):
-                        runner_lines.append(
-                            "  // artifact: "
-                            f"{self._cpp_comment(artifact_name)} -> "
-                            f"{self._cpp_comment(artifact_path)}"
-                        )
-            arg_type_names = step.get("arg_types", [])
-            step_args = step.get("call_args", [])
-            if not isinstance(step_args, list):
-                step_args = []
-            while len(step_arg_names) > len(step_args):
-                trailing_type = step_arg_types[-1] if step_arg_types else None
-                if trailing_type != "constexpr":
-                    break
-                step_arg_names.pop()
-                step_arg_types.pop()
-            required_step_args = len(step_arg_names)
-            while len(step_arg_names) < len(step_args):
-                step_arg_names.append(f"arg_{len(step_arg_names)}")
-                step_arg_types.append(None)
-            if len(step_args) < required_step_args:
-                runner_lines.extend(
-                    [
-                        "  // insufficient launch args for the lowered kernel signature",
-                        "  return -1;",
-                        "}",
-                        "",
-                    ]
-                )
-                continue
-
-            step_failed = False
-            for arg_index, arg in enumerate(step_args):
-                arg_type_suffix = ""
-                if isinstance(arg_type_names, list) and arg_index < len(arg_type_names):
-                    arg_type_suffix = (
-                        f" [type={self._cpp_comment(arg_type_names[arg_index])}]"
-                    )
-                arg_name = step_arg_names[arg_index]
-                signature_type = step_arg_types[arg_index]
-                if not isinstance(arg, dict):
-                    runner_lines.append(
-                        f"  // arg{arg_index}: {self._cpp_comment(arg)}{arg_type_suffix}"
-                    )
-                    runner_lines.append("  // unsupported opaque launch argument")
-                    runner_lines.append("  return -1;")
-                    step_failed = True
-                    continue
-
-                kind = arg.get("kind", "unknown")
-                if signature_type is not None and signature_type.startswith("*"):
-                    pointer_expr = "nullptr"
-                    source_bound = False
-                    buffer_entry: Optional[dict[str, Any]] = None
-                    source_buffer_entry: Optional[dict[str, Any]] = None
-                    if kind == "constant":
-                        name = arg.get("name", "unknown")
-                        weight_index = weight_index_map.get(name)
-                        buffer_entry = self.chipyard_buffers.get(str(name))
-                        if weight_index is not None:
-                            if emit_runner_debug_comments:
-                                runner_lines.append(
-                                    "  // "
-                                    f"arg{arg_index}: constant "
-                                    f"{self._cpp_comment(name)} -> weight_blob + "
-                                    f"kChipyardWeights[{weight_index}].offset{arg_type_suffix}"
-                                )
-                            pointer_expr = (
-                                f"weight_blob.data() + kChipyardWeights[{weight_index}].offset"
-                            )
-                            source_bound = True
-                    elif kind == "graph_input":
-                        name = arg.get("name", "unknown")
-                        input_index = input_index_map.get(name)
-                        buffer_entry = self.chipyard_buffers.get(str(name))
-                        if input_index is not None:
-                            if emit_runner_debug_comments:
-                                runner_lines.append(
-                                    "  // "
-                                    f"arg{arg_index}: graph_input "
-                                    f"{self._cpp_comment(name)} -> input_blob + "
-                                    f"kChipyardInputs[{input_index}].offset"
-                                    f"{arg_type_suffix}"
-                                )
-                            pointer_expr = (
-                                f"input_blob.data() + kChipyardInputs[{input_index}].offset"
-                            )
-                            source_bound = True
-                    elif kind == "buffer":
-                        name = arg.get("name", "unknown")
-                        source_name = self._resolve_chipyard_alias_name(
-                            arg.get("alias_of", name)
-                        )
-                        display_name = (
-                            str(name)
-                            if str(source_name) == str(name)
-                            else f"{name} (alias_of {source_name})"
-                        )
-                        buffer_entry = self.chipyard_buffers.get(str(name))
-                        source_buffer_entry = self.chipyard_buffers.get(str(source_name))
-                        source_role = str(
-                            (source_buffer_entry or buffer_entry or {}).get(
-                                "role", "intermediate"
-                            )
-                        )
-                        if source_role == "constant":
-                            weight_index = weight_index_map.get(source_name)
-                            if weight_index is not None:
-                                if emit_runner_debug_comments:
-                                    runner_lines.append(
-                                        "  // "
-                                        f"arg{arg_index}: buffer "
-                                        f"{self._cpp_comment(display_name)} -> weight_blob + "
-                                        f"kChipyardWeights[{weight_index}].offset{arg_type_suffix}"
-                                    )
-                                pointer_expr = (
-                                    f"weight_blob.data() + kChipyardWeights[{weight_index}].offset"
-                                )
-                                source_bound = True
-                        elif source_role == "graph_input":
-                            input_index = input_index_map.get(source_name)
-                            if input_index is not None:
-                                if emit_runner_debug_comments:
-                                    runner_lines.append(
-                                        "  // "
-                                        f"arg{arg_index}: buffer "
-                                        f"{self._cpp_comment(display_name)} -> input_blob + "
-                                        f"kChipyardInputs[{input_index}].offset{arg_type_suffix}"
-                                    )
-                                pointer_expr = (
-                                    f"input_blob.data() + kChipyardInputs[{input_index}].offset"
-                                )
-                                source_bound = True
-                        else:
-                            buffer_index = buffer_index_map.get(source_name)
-                            if buffer_index is not None:
-                                if emit_runner_debug_comments:
-                                    runner_lines.append(
-                                        "  // "
-                                        f"arg{arg_index}: buffer "
-                                        f"{self._cpp_comment(display_name)} -> buffers[{buffer_index}]"
-                                        f"{arg_type_suffix}"
-                                    )
-                                runner_lines.append(
-                                    "  if (ensure_buffer_allocated("
-                                    f"buffers, static_cast<int32_t>({buffer_index})) != 0) return -1;"
-                                )
-                                pointer_expr = f"buffers[{buffer_index}]"
-                                source_bound = True
-                    else:
-                        runner_lines.append(
-                            "  // "
-                            f"arg{arg_index}: unsupported tensor argument kind "
-                            f"{self._cpp_comment(kind)}{arg_type_suffix}"
-                        )
-
-                    if buffer_entry is None:
-                        buffer_entry = source_buffer_entry
-                    if buffer_entry is None:
-                        runner_lines.append("  // missing buffer metadata for tensor argument")
-                        runner_lines.append("  return -1;")
-                        step_failed = True
-                        continue
-
-                    if not source_bound:
-                        runner_lines.append("  // missing pointer source for tensor argument")
-                        runner_lines.append("  return -1;")
-                        step_failed = True
-                        continue
-
-                    size_hint = buffer_entry.get("size_hint", [])
-                    stride_hint = buffer_entry.get("stride_hint", [])
-                    if not isinstance(size_hint, list) or not isinstance(stride_hint, list):
-                        runner_lines.append("  // tensor argument is missing size/stride hints")
-                        runner_lines.append("  return -1;")
-                        step_failed = True
-                        continue
-
-                    rank = len(size_hint)
-                    if rank > 4:
-                        runner_lines.append(
-                            "  // tensor rank > 4 is not supported by the current runner ABI"
-                        )
-                        runner_lines.append("  return -1;")
-                        step_failed = True
-                        continue
-
-                    elem_cpp_type = self._cpp_scalar_type(signature_type[1:])
-                    offset_elems = int(buffer_entry.get("layout_offset_hint", 0))
-                    runner_lines.extend(
-                        [
-                            f"  auto arg{arg_index}_base = "
-                            f"reinterpret_cast<{elem_cpp_type}*>({pointer_expr});",
-                            f"  auto desc{arg_index} = "
-                            f"StridedMemRefType<{elem_cpp_type}, 4>{{}};",
-                            f"  desc{arg_index}.basePtr = arg{arg_index}_base;",
-                            f"  desc{arg_index}.data = arg{arg_index}_base + "
-                            f"static_cast<int64_t>({offset_elems});",
-                            f"  desc{arg_index}.offset = 0;",
-                        ]
-                    )
-                    for dim, size_value in enumerate(size_hint):
-                        stride_value = (
-                            stride_hint[dim] if dim < len(stride_hint) else 1
-                        ) or 1
-                        runner_lines.extend(
-                            [
-                                f"  desc{arg_index}.sizes[{dim}] = "
-                                f"static_cast<int64_t>({int(size_value)});",
-                                f"  desc{arg_index}.strides[{dim}] = "
-                                f"static_cast<int64_t>({int(stride_value)});",
-                            ]
-                        )
-                    runner_lines.append(
-                        f"  UnrankedMemRefType<{elem_cpp_type}> arg{arg_index}"
-                        f"{{static_cast<int64_t>({rank}), &desc{arg_index}}};"
-                    )
-                elif kind in {"constant", "graph_input", "buffer"}:
-                    name = arg.get("name", "unknown")
-                    pointer_expr = "nullptr"
-                    source_bound = False
-                    buffer_entry: Optional[dict[str, Any]] = None
-                    source_buffer_entry: Optional[dict[str, Any]] = None
-                    if kind == "constant":
-                        weight_index = weight_index_map.get(name)
-                        buffer_entry = self.chipyard_buffers.get(str(name))
-                        if weight_index is not None:
-                            if emit_runner_debug_comments:
-                                runner_lines.append(
-                                    "  // "
-                                    f"arg{arg_index}: scalar constant "
-                                    f"{self._cpp_comment(name)} -> weight_blob + "
-                                    f"kChipyardWeights[{weight_index}].offset{arg_type_suffix}"
-                                )
-                            pointer_expr = (
-                                f"weight_blob.data() + kChipyardWeights[{weight_index}].offset"
-                            )
-                            source_bound = True
-                    elif kind == "graph_input":
-                        input_index = input_index_map.get(name)
-                        buffer_entry = self.chipyard_buffers.get(str(name))
-                        if input_index is not None:
-                            if emit_runner_debug_comments:
-                                runner_lines.append(
-                                    "  // "
-                                    f"arg{arg_index}: scalar graph_input "
-                                    f"{self._cpp_comment(name)} -> input_blob + "
-                                    f"kChipyardInputs[{input_index}].offset{arg_type_suffix}"
-                                )
-                            pointer_expr = (
-                                f"input_blob.data() + kChipyardInputs[{input_index}].offset"
-                            )
-                            source_bound = True
-                    else:
-                        source_name = self._resolve_chipyard_alias_name(
-                            arg.get("alias_of", name)
-                        )
-                        display_name = (
-                            str(name)
-                            if str(source_name) == str(name)
-                            else f"{name} (alias_of {source_name})"
-                        )
-                        buffer_entry = self.chipyard_buffers.get(str(name))
-                        source_buffer_entry = self.chipyard_buffers.get(str(source_name))
-                        source_role = str(
-                            (source_buffer_entry or buffer_entry or {}).get(
-                                "role", "intermediate"
-                            )
-                        )
-                        if source_role == "constant":
-                            weight_index = weight_index_map.get(source_name)
-                            if weight_index is not None:
-                                if emit_runner_debug_comments:
-                                    runner_lines.append(
-                                        "  // "
-                                        f"arg{arg_index}: scalar buffer "
-                                        f"{self._cpp_comment(display_name)} -> weight_blob + "
-                                        f"kChipyardWeights[{weight_index}].offset{arg_type_suffix}"
-                                    )
-                                pointer_expr = (
-                                    f"weight_blob.data() + kChipyardWeights[{weight_index}].offset"
-                                )
-                                source_bound = True
-                        elif source_role == "graph_input":
-                            input_index = input_index_map.get(source_name)
-                            if input_index is not None:
-                                if emit_runner_debug_comments:
-                                    runner_lines.append(
-                                        "  // "
-                                        f"arg{arg_index}: scalar buffer "
-                                        f"{self._cpp_comment(display_name)} -> input_blob + "
-                                        f"kChipyardInputs[{input_index}].offset{arg_type_suffix}"
-                                    )
-                                pointer_expr = (
-                                    f"input_blob.data() + kChipyardInputs[{input_index}].offset"
-                                )
-                                source_bound = True
-                        else:
-                            buffer_index = buffer_index_map.get(source_name)
-                            if buffer_index is not None:
-                                if emit_runner_debug_comments:
-                                    runner_lines.append(
-                                        "  // "
-                                        f"arg{arg_index}: scalar buffer "
-                                        f"{self._cpp_comment(display_name)} -> buffers[{buffer_index}]"
-                                        f"{arg_type_suffix}"
-                                    )
-                                runner_lines.append(
-                                    "  if (ensure_buffer_allocated("
-                                    f"buffers, static_cast<int32_t>({buffer_index})) != 0) return -1;"
-                                )
-                                pointer_expr = f"buffers[{buffer_index}]"
-                                source_bound = True
-
-                    if buffer_entry is None:
-                        buffer_entry = source_buffer_entry
-                    if buffer_entry is None or not source_bound:
-                        runner_lines.append("  // missing buffer metadata for scalar argument")
-                        runner_lines.append("  return -1;")
-                        step_failed = True
-                    else:
-                        size_hint = buffer_entry.get("size_hint", [])
-                        if not isinstance(size_hint, list):
-                            size_hint = []
-                        numel_hint = 1
-                        for size_value in size_hint:
-                            numel_hint *= int(size_value)
-                        if numel_hint != 1:
-                            runner_lines.append(
-                                "  // tensor argument in scalar position must have exactly one element"
-                            )
-                            runner_lines.append("  return -1;")
-                            step_failed = True
-                        else:
-                            elem_cpp_type = self._cpp_scalar_type(signature_type)
-                            offset_elems = int(buffer_entry.get("layout_offset_hint", 0))
-                            runner_lines.extend(
-                                [
-                                    f"  auto arg{arg_index}_ptr = "
-                                    f"reinterpret_cast<const {elem_cpp_type}*>({pointer_expr});",
-                                    f"  {elem_cpp_type} arg{arg_index} = "
-                                    f"arg{arg_index}_ptr[static_cast<int64_t>({offset_elems})];",
-                                ]
-                            )
-                elif kind == "scalar":
-                    if emit_runner_debug_comments:
-                        runner_lines.append(
-                            "  // "
-                            f"arg{arg_index}: scalar {self._cpp_comment(arg.get('value'))}"
-                            f"{arg_type_suffix}"
-                        )
-                    runner_lines.append(
-                        f"  {self._cpp_scalar_type(signature_type)} arg{arg_index} = "
-                        f"{self._cpp_scalar_literal(arg.get('value'), signature_type)};"
-                    )
-                else:
-                    value = arg.get("expr", arg)
-                    runner_lines.append(
-                        "  // "
-                        f"arg{arg_index}: {self._cpp_comment(kind)} "
-                        f"{self._cpp_comment(value)}{arg_type_suffix}"
-                    )
-                    runner_lines.append("  // unresolved symbolic launch argument")
-                    runner_lines.append("  return -1;")
-                    step_failed = True
-
-                if (
-                    not step_failed
-                    and arg_index < len(step_arg_names)
-                    and arg_name.isidentifier()
-                    and not (signature_type is not None and signature_type.startswith("*"))
-                ):
-                    runner_lines.append(f"  auto {arg_name} = arg{arg_index};")
-
-            if isinstance(step_triton_meta, dict):
-                raw_constants = step_triton_meta.get("constants", {})
-                if isinstance(raw_constants, dict):
-                    bound_names = {
-                        name
-                        for name in step_arg_names[: len(step_args)]
-                        if isinstance(name, str)
-                    }
-                    for raw_name, raw_value in raw_constants.items():
-                        name = str(raw_name)
-                        if not name.isidentifier() or name in bound_names:
-                            continue
-                        runner_lines.append(
-                            f"  const auto {name} = {self._cpp_untyped_scalar_literal(raw_value)};"
-                        )
-
-            if step_failed:
-                runner_lines.extend(["}", ""])
-                continue
-
-            step_arg_index_by_name: dict[str, int] = {}
-            for arg_index, arg_name in enumerate(step_arg_names[: len(step_args)]):
-                step_arg_index_by_name.setdefault(arg_name, arg_index)
-
-            call_locals = []
-            missing_call_binding = False
-            for runtime_name, signature_type in signature_items:
-                arg_index = step_arg_index_by_name.get(runtime_name)
-                if arg_index is None:
-                    runner_lines.extend(
-                        [
-                            "  // missing runtime arg binding for the lowered kernel signature",
-                            "  return -1;",
-                            "}",
-                            "",
-                        ]
-                    )
-                    missing_call_binding = True
-                    break
-                if signature_type.startswith("*"):
-                    call_locals.extend(
-                        [f"arg{arg_index}.rank", f"arg{arg_index}.descriptor"]
-                    )
-                else:
-                    call_locals.append(f"arg{arg_index}")
-            if missing_call_binding:
-                continue
-            call_locals.extend(["gridX", "gridY", "gridZ", "pidX", "pidY", "pidZ"])
-            site_choice_entries: list[dict[str, Any]] = []
-            if step_autotune_site is not None:
-                if bool(step_autotune_site.get("dispatch_supported", False)):
-                    site_choice_entries = [
-                        choice
-                        for choice in step_autotune_site.get("choices", [])
-                        if isinstance(choice, dict) and choice.get("kernel_name")
-                    ]
-            if site_choice_entries:
-                runner_lines.append("  const std::uint64_t cycle_start = rdcycle();")
-                runner_lines.append("  switch (candidate_index) {")
-                for choice_index, choice in enumerate(site_choice_entries):
-                    candidate_kernel_name = str(choice.get("kernel_name", kernel_name))
-                    candidate_signature_items = list(
-                        choice.get("signature_items", signature_items)
-                    )
-                    candidate_call_locals: list[str] = []
-                    candidate_missing_binding = False
-                    for runtime_name, candidate_signature_type in candidate_signature_items:
-                        arg_index = step_arg_index_by_name.get(runtime_name)
-                        if arg_index is None:
-                            candidate_missing_binding = True
-                            break
-                        if candidate_signature_type.startswith("*"):
-                            candidate_call_locals.extend(
-                                [f"arg{arg_index}.rank", f"arg{arg_index}.descriptor"]
-                            )
-                        else:
-                            candidate_call_locals.append(f"arg{arg_index}")
-                    candidate_call_locals.extend(
-                        ["gridX", "gridY", "gridZ", "pidX", "pidY", "pidZ"]
-                    )
-                    candidate_grid_args = self._concrete_grid_args(choice)
-                    candidate_grid_expr = (
-                        None
-                        if candidate_grid_args is not None
-                        else self._materialize_grid_placeholders(
-                            self._kernel_grid_expr(choice),
-                            step_arg_index_by_name,
-                            len(step_args),
-                        )
-                    )
-                    runner_lines.append(f"  case {choice_index}: {{")
-                    if candidate_missing_binding:
-                        runner_lines.extend(
-                            [
-                                "    // candidate runtime signature does not match this launch step",
-                                "    return -1;",
-                                "  }",
-                            ]
-                        )
-                        continue
-                    if candidate_grid_args is not None:
-                        runner_lines.extend(
-                            [
-                                f"    uint32_t grid_0 = {candidate_grid_args[0]};",
-                                f"    uint32_t grid_1 = {candidate_grid_args[1]};",
-                                f"    uint32_t grid_2 = {candidate_grid_args[2]};",
-                            ]
-                        )
-                    elif candidate_grid_expr is None:
-                        runner_lines.extend(
-                            [
-                                "    // missing candidate Triton grid metadata; defaulting to a 1x1x1 launch",
-                                "    uint32_t grid_0 = 1;",
-                                "    uint32_t grid_1 = 1;",
-                                "    uint32_t grid_2 = 1;",
-                            ]
-                        )
-                    else:
-                        runner_lines.extend(
-                            [
-                                f"    {line}"
-                                for line in getattr(candidate_grid_expr, "prefix", [])
-                            ]
-                        )
-                        runner_lines.extend(
-                            [
-                                f"    uint32_t grid_0 = {candidate_grid_expr.x_grid};",
-                                f"    uint32_t grid_1 = {candidate_grid_expr.y_grid};",
-                                f"    uint32_t grid_2 = {candidate_grid_expr.z_grid};",
-                            ]
-                        )
-                    runner_lines.extend(
-                        [
-                            "    const int32_t gridX = static_cast<int32_t>(grid_0);",
-                            "    const int32_t gridY = static_cast<int32_t>(grid_1);",
-                            "    const int32_t gridZ = static_cast<int32_t>(grid_2);",
-                            "    for (int32_t pidX = 0; pidX < gridX; ++pidX) {",
-                            "      for (int32_t pidY = 0; pidY < gridY; ++pidY) {",
-                            "        for (int32_t pidZ = 0; pidZ < gridZ; ++pidZ) {",
-                            f"          {candidate_kernel_name}({', '.join(candidate_call_locals)});"
-                            if candidate_call_locals
-                            else f"          {candidate_kernel_name}();",
-                            "        }",
-                            "      }",
-                            "    }",
-                            "    break;",
-                            "  }",
-                        ]
-                    )
-                runner_lines.extend(
-                    [
-                        "  default:",
-                        "    return -1;",
-                        "  }",
-                        "  const std::uint64_t cycle_end = rdcycle();",
-                        "  if (total_cycles != nullptr) {",
-                        "    *total_cycles += (cycle_end - cycle_start);",
-                        "  }",
-                        "  return 0;",
-                        "}",
-                        "",
-                    ]
-                )
-                continue
-
-            grid_expr = self._materialize_grid_placeholders(
-                self._kernel_grid_expr(kernel_info),
-                step_arg_index_by_name,
-                len(step_args),
-            )
-            if grid_expr is None:
-                runner_lines.extend(
-                    [
-                        "  // missing selected Triton grid metadata; defaulting to a 1x1x1 launch",
-                        "  uint32_t grid_0 = 1;",
-                        "  uint32_t grid_1 = 1;",
-                        "  uint32_t grid_2 = 1;",
-                    ]
-                )
-            else:
-                runner_lines.extend(
-                    [f"  {line}" for line in getattr(grid_expr, "prefix", [])]
-                )
-                runner_lines.extend(
-                    [
-                        f"  uint32_t grid_0 = {grid_expr.x_grid};",
-                        f"  uint32_t grid_1 = {grid_expr.y_grid};",
-                        f"  uint32_t grid_2 = {grid_expr.z_grid};",
-                    ]
-                )
-            runner_lines.extend(
-                [
-                    "  const int32_t gridX = static_cast<int32_t>(grid_0);",
-                    "  const int32_t gridY = static_cast<int32_t>(grid_1);",
-                    "  const int32_t gridZ = static_cast<int32_t>(grid_2);",
-                    "  const std::uint64_t cycle_start = rdcycle();",
-                    "  for (int32_t pidX = 0; pidX < gridX; ++pidX) {",
-                    "    for (int32_t pidY = 0; pidY < gridY; ++pidY) {",
-                    "      for (int32_t pidZ = 0; pidZ < gridZ; ++pidZ) {",
-                    f"        {kernel_name}({', '.join(call_locals)});"
-                    if call_locals
-                    else f"        {kernel_name}();",
-                    "      }",
-                    "    }",
-                    "  }",
-                    "  const std::uint64_t cycle_end = rdcycle();",
-                    "  if (total_cycles != nullptr) {",
-                    "    *total_cycles += (cycle_end - cycle_start);",
-                    "  }",
-                    "  return 0;",
-                    "}",
-                    "",
-                ]
-            )
-
-        autotune_site_entries: list[str] = []
-        if ordered_deferred_autotune_sites:
-            for site_index, site in enumerate(ordered_deferred_autotune_sites):
-                site_id = str(site.get("site_id", f"site_{site_index}"))
-                step_index = int(site.get("step_index", -1))
-                default_choice_index = int(site.get("default_choice_index", 0))
-                step_kernel_name = str(site.get("step_kernel_name", "unknown_kernel"))
-                dispatch_supported = bool(site.get("dispatch_supported", False))
-                dispatch_reason = str(site.get("dispatch_reason", ""))
-                site_choices = [
-                    choice
-                    for choice in site.get("choices", [])
-                    if isinstance(choice, dict) and choice.get("kernel_name")
-                ]
-                candidate_array_expr = "nullptr"
-                if site_choices:
-                    candidate_array_name = (
-                        f"kChipyardAutotuneSite{site_index}Candidates"
-                    )
-                    runner_lines.extend(
-                        [
-                            "static const ChipyardAutotuneCandidate "
-                            f"{candidate_array_name}[] = {{",
-                            *[
-                                "  {"
-                                f"static_cast<int32_t>({choice_index}), "
-                                f'"{self._cpp_comment(choice.get("kernel_name", "unknown_kernel"))}"'
-                                "},"
-                                for choice_index, choice in enumerate(site_choices)
-                            ],
-                            "};",
-                            "",
-                        ]
-                    )
-                    candidate_array_expr = candidate_array_name
-                autotune_site_entries.append(
-                    "  {"
-                    f"static_cast<std::size_t>({site_index}), "
-                    f"static_cast<int32_t>({default_choice_index}), "
-                    f"static_cast<int32_t>({1 if dispatch_supported else 0}), "
-                    f'"{self._cpp_comment(site_id)}", '
-                    f'"{self._cpp_comment(dispatch_reason)}", '
-                    f'"{self._cpp_comment(step_kernel_name)}", '
-                    f"static_cast<std::size_t>({len(site_choices)}), "
-                    f"{candidate_array_expr}, "
-                    f"&launch_step_{step_index}"
-                    "},"
-                )
-            runner_lines.extend(
-                [
-                    "static const ChipyardAutotuneSitePlan kChipyardAutotuneSites[] = {",
-                    *autotune_site_entries,
-                    "};",
-                    "",
-                ]
-            )
-        else:
-            runner_lines.extend(
-                [
-                    "static const ChipyardAutotuneSitePlan* kChipyardAutotuneSites = nullptr;",
-                    "",
-                ]
-            )
-
-        step_plan_entries: list[str] = []
-        for step in self.chipyard_plan:
-            step_index = int(step["index"])
-            step_kind = step.get("kind")
-            if step_kind == "alloc":
-                buffer_name = step.get("name")
-                buffer_index = buffer_index_map.get(buffer_name)
-                if buffer_index is None:
-                    continue
-                alias_source_name = self._resolve_chipyard_alias_name(buffer_name)
-                if str(alias_source_name) != str(buffer_name):
-                    continue
-                step_plan_entries.append(
-                    "  {ChipyardStepKind::Alloc, "
-                    f"static_cast<int32_t>({buffer_index}), "
-                    "static_cast<int32_t>(-1), nullptr, nullptr},"
-                )
-            elif step_kind == "free":
-                buffer_name = step.get("name")
-                buffer_index = buffer_index_map.get(buffer_name)
-                if buffer_index is None:
-                    continue
-                buffer_entry = self.chipyard_buffers.get(str(buffer_name), {})
-                buffer_role = str(buffer_entry.get("role", "intermediate"))
-                if buffer_role in {"graph_input", "constant"}:
-                    continue
-                alias_source_name = self._resolve_chipyard_alias_name(buffer_name)
-                if str(alias_source_name) != str(buffer_name):
-                    continue
-                step_plan_entries.append(
-                    "  {ChipyardStepKind::Free, "
-                    f"static_cast<int32_t>({buffer_index}), "
-                    "static_cast<int32_t>(-1), nullptr, nullptr},"
-                )
-            elif step_kind == "launch":
-                site_index = deferred_autotune_site_index_by_step.get(step_index)
-                step_plan_entries.append(
-                    "  {ChipyardStepKind::Launch, "
-                    "static_cast<int32_t>(-1), "
-                    f"static_cast<int32_t>({site_index if site_index is not None else -1}), "
-                    f"&launch_step_{step_index}, nullptr"
-                    "},"
-                )
-            elif step_kind == "avg_pool2d":
-                step_plan_entries.append(
-                    "  {ChipyardStepKind::AvgPool2d, "
-                    "static_cast<int32_t>(-1), "
-                    "static_cast<int32_t>(-1), "
-                    "nullptr, "
-                    f"&avg_pool2d_step_{step_index}"
-                    "},"
-                )
-
-        runner_lines.extend(
-            [
-                f"constexpr std::size_t kChipyardExecutableStepCount = {len(step_plan_entries)};",
-                "",
-            ]
-        )
-        if step_plan_entries:
-            runner_lines.extend(
-                [
-                    "static const ChipyardStepPlan kChipyardExecutableSteps[] = {",
-                    *step_plan_entries,
-                    "};",
-                    "",
-                ]
-            )
-        else:
-            runner_lines.extend(
-                [
-                    "static const ChipyardStepPlan* kChipyardExecutableSteps = nullptr;",
-                    "",
-                ]
-            )
-
-        runner_lines.extend(
-            [
-                "static const char* chipyard_autotune_kernel_name(",
-                "    const ChipyardAutotuneSitePlan& site,",
-                "    int32_t candidate_index) {",
-                "  if (site.dispatch_supported == 0) {",
-                "    return site.step_kernel_name;",
-                "  }",
-                "  for (std::size_t candidate_offset = 0;",
-                "       candidate_offset < site.candidate_count;",
-                "       ++candidate_offset) {",
-                "    const auto& candidate = site.candidates[candidate_offset];",
-                "    if (candidate.candidate_index == candidate_index) {",
-                "      return candidate.kernel_name;",
-                "    }",
-                "  }",
-                '  return "unknown_kernel";',
-                "}",
-                "",
-                "static int chipyard_autotune_site(",
-                "    RunnerState& state,",
-                "    const ChipyardAutotuneSitePlan& site,",
-                "    std::uint64_t* autotune_cycles) {",
-                "  int32_t chosen_index = site.default_choice_index;",
-                "  bool have_best = false;",
-                "  std::uint64_t best_cycles = 0;",
-                "  if (site.launch_fn == nullptr) {",
-                "    return -1;",
-                "  }",
-                "  if (site.dispatch_supported != 0) {",
-                "    for (std::size_t candidate_offset = 0;",
-                "         candidate_offset < site.candidate_count;",
-                "         ++candidate_offset) {",
-                "      const int32_t candidate_index =",
-                "          site.candidates[candidate_offset].candidate_index;",
-                "      std::uint64_t candidate_cycles = 0;",
-                "      if (site.launch_fn(state, candidate_index, &candidate_cycles) != 0) {",
-                "        return -1;",
-                "      }",
-                "      if (autotune_cycles != nullptr) {",
-                "        *autotune_cycles += candidate_cycles;",
-                "      }",
-                "      if (!have_best || candidate_cycles < best_cycles) {",
-                "        chosen_index = candidate_index;",
-                "        best_cycles = candidate_cycles;",
-                "        have_best = true;",
-                "      }",
-                "    }",
-                "    if (!have_best) {",
-                "      return -1;",
-                "    }",
-                "    if (site.launch_fn(state, chosen_index, nullptr) != 0) {",
-                "      return -1;",
-                "    }",
-                "  } else {",
-                "    if (site.launch_fn(state, chosen_index, &best_cycles) != 0) {",
-                "      return -1;",
-                "    }",
-                "    if (autotune_cycles != nullptr) {",
-                "      *autotune_cycles += best_cycles;",
-                "    }",
-                "  }",
-                "  if (site.site_index < state.best_kernel_indices.size()) {",
-                "    state.best_kernel_indices[site.site_index] = chosen_index;",
-                "  }",
-                '  std::printf("autotune_site=%zu site_id=%s dispatch_supported=%d best_candidate=%d best_kernel=%s best_cycles=%llu\\n",',
-                "      site.site_index,",
-                "      site.site_id,",
-                "      static_cast<int>(site.dispatch_supported),",
-                "      static_cast<int>(chosen_index),",
-                "      chipyard_autotune_kernel_name(site, chosen_index),",
-                "      static_cast<unsigned long long>(best_cycles));",
-                "  if (site.dispatch_reason != nullptr && site.dispatch_reason[0] != '\\0') {",
-                '    std::printf("autotune_site_reason=%s\\n", site.dispatch_reason);',
-                "  }",
-                "  return 0;",
-                "}",
-                "",
-                "static int execute_chipyard_step(",
-                "    const ChipyardStepPlan& step,",
-                "    RunnerState& state,",
-                "    bool allow_autotune,",
-                "    std::uint64_t* autotune_kernel_cycles,",
-                "    std::uint64_t* model_kernel_cycles) {",
-                "  auto& buffers = state.buffers;",
-                "  switch (step.kind) {",
-                "    case ChipyardStepKind::Alloc:",
-                "      return ensure_buffer_allocated(buffers, step.buffer_index);",
-                "    case ChipyardStepKind::Free:",
-                "      if (step.buffer_index < 0) {",
-                "        return -1;",
-                "      }",
-                "      if (static_cast<std::size_t>(step.buffer_index) >= buffers.size()) {",
-                "        return -1;",
-                "      }",
-                "      std::free(buffers[step.buffer_index]);",
-                "      buffers[step.buffer_index] = nullptr;",
-                "      return 0;",
-                "    case ChipyardStepKind::Launch: {",
-                "      if (step.launch_fn == nullptr) {",
-                "        return -1;",
-                "      }",
-                "      if (step.autotune_site_index >= 0) {",
-                "        if (static_cast<std::size_t>(step.autotune_site_index) >=",
-                "            kChipyardAutotuneSiteCount) {",
-                "          return -1;",
-                "        }",
-                "        const auto& site = kChipyardAutotuneSites[step.autotune_site_index];",
-                "        int32_t candidate_index = site.default_choice_index;",
-                "        if (static_cast<std::size_t>(step.autotune_site_index) <",
-                "            state.best_kernel_indices.size()) {",
-                "          candidate_index =",
-                "              state.best_kernel_indices[step.autotune_site_index];",
-                "        }",
-                "        if (candidate_index < 0) {",
-                "          if (!allow_autotune) {",
-                "            candidate_index = site.default_choice_index;",
-                "          } else {",
-                "            return chipyard_autotune_site(",
-                "                state, site, autotune_kernel_cycles);",
-                "          }",
-                "        }",
-                "        return step.launch_fn(state, candidate_index, model_kernel_cycles);",
-                "      }",
-                "      return step.launch_fn(",
-                "          state, static_cast<int32_t>(0), model_kernel_cycles);",
-                "    }",
-                "    case ChipyardStepKind::AvgPool2d:",
-                "      if (step.extern_fn == nullptr) {",
-                "        return -1;",
-                "      }",
-                "      return step.extern_fn(state, model_kernel_cycles);",
-                "  }",
-                "  return -1;",
-                "}",
-                "",
-                "static void print_best_kernel_table(const RunnerState& state) {",
-                "  if (kChipyardAutotuneSiteCount == 0) {",
-                "    return;",
-                "  }",
-                '  std::printf("best_kernel_table_begin count=%zu\\n",',
-                "      static_cast<std::size_t>(kChipyardAutotuneSiteCount));",
-                "  for (std::size_t site_index = 0;",
-                "       site_index < kChipyardAutotuneSiteCount;",
-                "       ++site_index) {",
-                "    const auto& site = kChipyardAutotuneSites[site_index];",
-                "    int32_t chosen_index = site.default_choice_index;",
-                "    if (site_index < state.best_kernel_indices.size() &&",
-                "        state.best_kernel_indices[site_index] >= 0) {",
-                "      chosen_index = state.best_kernel_indices[site_index];",
-                "    }",
-                '    std::printf("best_kernel_table site=%zu site_id=%s candidate_count=%d default_candidate=%d candidate=%d dispatch_supported=%d kernel=%s\\n",',
-                "        site_index,",
-                "        site.site_id,",
-                "        static_cast<int>(site.candidate_count),",
-                "        static_cast<int>(site.default_choice_index),",
-                "        static_cast<int>(chosen_index),",
-                "        static_cast<int>(site.dispatch_supported),",
-                "        chipyard_autotune_kernel_name(site, chosen_index));",
-                "  }",
-                '  std::printf("best_kernel_table_end\\n");',
-                "}",
-                "",
-                "static int execute_model_steps(",
-                "    RunnerState& state,",
-                "    const char* outputs_path,",
-                "    bool capture_outputs,",
-                "    bool allow_autotune,",
-                "    std::uint64_t* autotune_kernel_cycles,",
-                "    std::uint64_t* model_kernel_cycles) {",
-                "  for (std::size_t step_index = 0;",
-                "       step_index < kChipyardExecutableStepCount;",
-                "       ++step_index) {",
-                "    if (execute_chipyard_step(",
-                "            kChipyardExecutableSteps[step_index],",
-                "            state,",
-                "            allow_autotune,",
-                "            autotune_kernel_cycles,",
-                "            model_kernel_cycles) != 0) {",
-                "      return -1;",
-                "    }",
-                "  }",
-            ]
+        signature_dispatch_count = self._emit_chipyard_launch_runtime_plans(
+            runner_lines=runner_lines,
+            declared_kernels=declared_kernels,
+            launch_instances=launch_instances,
+            launch_instance_index_by_step=launch_instance_index_by_step,
+            ordered_deferred_autotune_sites=ordered_deferred_autotune_sites,
+            kernel_map=kernel_map,
+            buffer_index_map=buffer_index_map,
+            emit_runner_debug_comments=emit_runner_debug_comments,
         )
 
+        execute_model_epilogue_lines: list[str] = []
         if outputs:
-            runner_lines.extend(
+            execute_model_epilogue_lines.extend(
                 [
                     "  if (capture_outputs) {",
                     f"    state.output_blob.resize(static_cast<std::size_t>({total_output_bytes}));",
@@ -3564,7 +5606,17 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                     buffer_index = buffer_index_map.get(output_source_name)
                     if buffer_index is not None:
                         pointer_expr = f"state.buffers[{buffer_index}]"
-                runner_lines.extend(
+                output_offset_bytes = (
+                    int(output_buffer.get("layout_offset_hint", 0))
+                    * self._torch_dtype_itemsize(output_buffer.get("dtype"))
+                )
+                source_pointer_expr = pointer_expr
+                if output_offset_bytes != 0:
+                    source_pointer_expr = (
+                        "reinterpret_cast<const std::uint8_t*>("
+                        f"{pointer_expr}) + static_cast<std::size_t>({output_offset_bytes})"
+                    )
+                execute_model_epilogue_lines.extend(
                     [
                         f"    if ({pointer_expr} == nullptr && "
                         f"kChipyardOutputs[{output_index}].nbytes != 0) {{",
@@ -3573,12 +5625,12 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                         f"    if (kChipyardOutputs[{output_index}].nbytes != 0) {{",
                         "      std::memcpy(",
                         f"          state.output_blob.data() + kChipyardOutputs[{output_index}].offset,",
-                        f"          {pointer_expr},",
+                        f"          {source_pointer_expr},",
                         f"          kChipyardOutputs[{output_index}].nbytes);",
                         "    }",
                     ]
                 )
-            runner_lines.extend(
+            execute_model_epilogue_lines.extend(
                 [
                     "    int output_status = store_external_blob(outputs_path, state.output_blob);",
                     "    if (output_status != 0) {",
@@ -3588,17 +5640,21 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 ]
             )
         else:
-            runner_lines.extend(
+            execute_model_epilogue_lines.extend(
                 [
                     "  (void)outputs_path;",
                     "  (void)capture_outputs;",
                 ]
             )
 
+        self._emit_chipyard_runner_execution_helpers(
+            runner_lines=runner_lines,
+            signature_dispatch_count=signature_dispatch_count,
+            execute_model_epilogue_lines=execute_model_epilogue_lines,
+        )
+
         runner_lines.extend(
             [
-                "  return 0;",
-                "}",
                 "",
                 "static int autotune(",
                 "    RunnerState& state,",
@@ -3610,7 +5666,7 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 "  }",
                 "  reset_runner_state_buffers(state);",
                 "  const int autotune_status = execute_model_steps(",
-                "      state, nullptr, false, true, autotune_kernel_cycles, nullptr);",
+                "      state, nullptr, false, true, autotune_kernel_cycles, nullptr, nullptr);",
                 "  if (autotune_status != 0) {",
                 "    reset_runner_state_buffers(state);",
                 "    return autotune_status;",
@@ -3624,13 +5680,14 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 "    RunnerState& state,",
                 "    const char* outputs_path,",
                 "    bool capture_outputs,",
-                "    std::uint64_t* model_kernel_cycles) {",
+                "    std::uint64_t* model_kernel_cycles,",
+                "    std::vector<ChipyardKernelCycleStat>* kernel_cycle_stats) {",
                 "  if (model_kernel_cycles != nullptr) {",
                 "    *model_kernel_cycles = 0;",
                 "  }",
                 "  reset_runner_state_buffers(state);",
                 "  const int model_status = execute_model_steps(",
-                "      state, outputs_path, capture_outputs, false, nullptr, model_kernel_cycles);",
+                "      state, outputs_path, capture_outputs, false, nullptr, model_kernel_cycles, kernel_cycle_stats);",
                 "  reset_runner_state_buffers(state);",
                 "  return model_status;",
                 "}",
@@ -3638,10 +5695,17 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 "int run_chipyard_model(",
                 "    const char* inputs_path,",
                 "    const char* weights_path,",
-                "    const char* outputs_path) {",
+                "    const char* outputs_path,",
+                "    const RunnerOptions& options) {",
                 "  RunnerState state;",
+                "  state.options = options;",
                 "  std::uint64_t autotune_kernel_cycles = 0;",
                 "  std::uint64_t model_kernel_cycles_sum = 0;",
+                "  std::vector<ChipyardKernelCycleStat> kernel_cycle_stats;",
+                "  std::uint64_t full_model_cycles_sum = 0;",
+                "  std::uint64_t full_model_cycles_min = 0;",
+                "  std::uint64_t full_model_cycles_max = 0;",
+                "  std::uint64_t full_model_cycles_samples = 0;",
             ]
         )
 
@@ -3684,50 +5748,79 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
 
         runner_lines.extend(
             [
+                '  state.model_log = std::fopen("model.log", "w");',
+                "  if (state.model_log == nullptr) {",
+                "    reset_runner_state_buffers(state);",
+                "    return -1;",
+                "  }",
+                '  state.autotune_log = std::fopen("autotune.log", "w");',
+                "  if (state.autotune_log == nullptr) {",
+                "    chipyard_close_log_files(state);",
+                "    reset_runner_state_buffers(state);",
+                "    return -1;",
+                "  }",
+                '  std::fprintf(state.autotune_log, "Autotune Log\\n\\n");',
+                "",
+                '  std::printf("autotuning...\\n");',
                 "  const int autotune_status = autotune(",
                 "      state, &autotune_kernel_cycles);",
                 "  if (autotune_status != 0) {",
+                "    chipyard_close_log_files(state);",
                 "    reset_runner_state_buffers(state);",
                 "    return autotune_status;",
                 "  }",
+                '  std::printf("autotune done.\\n");',
                 "",
+                '  std::printf("model launch phase\\n");',
                 "  for (int32_t model_run = 0; model_run < kChipyardModelRepeatCount; ++model_run) {",
                 "    std::uint64_t model_kernel_cycles = 0;",
+                "    const std::uint64_t full_model_cycle_start = rdcycle();",
                 "    int model_status = run_model(",
                 "        state,",
                 "        outputs_path,",
                 "        model_run + 1 == kChipyardModelRepeatCount,",
-                "        &model_kernel_cycles);",
+                "        &model_kernel_cycles,",
+                "        &kernel_cycle_stats);",
+                "    const std::uint64_t full_model_cycles =",
+                "        rdcycle() - full_model_cycle_start;",
                 "    if (model_status != 0) {",
+                "      chipyard_close_log_files(state);",
                 "      reset_runner_state_buffers(state);",
                 "      return model_status;",
                 "    }",
                 "    model_kernel_cycles_sum += model_kernel_cycles;",
-                '    std::printf("model_run=%d/%d total_kernel_cycles=%llu\\n",',
+                "    full_model_cycles_sum += full_model_cycles;",
+                "    if (full_model_cycles_samples == 0 ||",
+                "        full_model_cycles < full_model_cycles_min) {",
+                "      full_model_cycles_min = full_model_cycles;",
+                "    }",
+                "    if (full_model_cycles_samples == 0 ||",
+                "        full_model_cycles > full_model_cycles_max) {",
+                "      full_model_cycles_max = full_model_cycles;",
+                "    }",
+                "    ++full_model_cycles_samples;",
+                '    std::printf("model launch %d/%d cycle:%llu\\n",',
                 "        static_cast<int>(model_run + 1),",
                 "        static_cast<int>(kChipyardModelRepeatCount),",
                 "        static_cast<unsigned long long>(model_kernel_cycles));",
                 "  }",
-                "  const std::uint64_t total_kernel_cycles_avg =",
-                "      kChipyardModelRepeatCount > 0",
-                "          ? (model_kernel_cycles_sum /",
-                "             static_cast<std::uint64_t>(kChipyardModelRepeatCount))",
-                "          : 0;",
                 "  const double total_kernel_cycles_avg_fp =",
                 "      kChipyardModelRepeatCount > 0",
                 "          ? (static_cast<double>(model_kernel_cycles_sum) /",
                 "             static_cast<double>(kChipyardModelRepeatCount))",
                 "          : 0.0;",
-                '  std::printf("autotune_kernel_cycles=%llu\\n",',
-                "      static_cast<unsigned long long>(autotune_kernel_cycles));",
-                '  std::printf("model_repeat_count=%d\\n",',
-                "      static_cast<int>(kChipyardModelRepeatCount));",
-                '  std::printf("total_kernel_cycles_sum=%llu\\n",',
-                "      static_cast<unsigned long long>(model_kernel_cycles_sum));",
-                '  std::printf("total_kernel_cycles=%llu\\n",',
-                "      static_cast<unsigned long long>(total_kernel_cycles_avg));",
-                '  std::printf("total_kernel_cycles_avg=%.2f\\n",',
+                '  std::printf("end\\n");',
+                '  std::printf("avg model launch cycle:%.2f\\n",',
                 "      total_kernel_cycles_avg_fp);",
+                "  chipyard_write_model_log(",
+                "      state.model_log,",
+                "      kernel_cycle_stats,",
+                "      full_model_cycles_sum,",
+                "      full_model_cycles_min,",
+                "      full_model_cycles_max,",
+                "      full_model_cycles_samples,",
+                "      model_kernel_cycles_sum);",
+                "  chipyard_close_log_files(state);",
                 "  reset_runner_state_buffers(state);",
                 "  return 0;",
                 "}",
@@ -3735,11 +5828,24 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 "}  // namespace torch::inductor",
                 "",
                 "int main(int argc, char** argv) {",
-                "  const char* inputs_path = argc > 1 ? argv[1] : nullptr;",
-                "  const char* weights_path = argc > 2 ? argv[2] : nullptr;",
-                "  const char* outputs_path = argc > 3 ? argv[3] : nullptr;",
+                "  torch::inductor::RunnerOptions options{};",
+                "  const char* positional_args[3] = {nullptr, nullptr, nullptr};",
+                "  int positional_count = 0;",
+                "  for (int arg_index = 1; arg_index < argc; ++arg_index) {",
+                "    const char* arg = argv[arg_index];",
+                '    if (arg != nullptr && std::strcmp(arg, "--log-autotune") == 0) {',
+                "      continue;",
+                "    }",
+                '    if (arg != nullptr && std::strcmp(arg, "--log-kernels") == 0) {',
+                "      continue;",
+                "    }",
+                "    if (positional_count >= 3) {",
+                "      return -1;",
+                "    }",
+                "    positional_args[positional_count++] = arg;",
+                "  }",
                 "  return torch::inductor::run_chipyard_model(",
-                "      inputs_path, weights_path, outputs_path);",
+                "      positional_args[0], positional_args[1], positional_args[2], options);",
                 "}",
                 "",
             ]
@@ -3755,6 +5861,7 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
             output_elf_path=build_artifacts.output_elf_path,
             weights_blob_path=self.chipyard_weights_blob_path,
         )
+        self._materialize_chipyard_weights_blob(weight_plan)
         self.chipyard_run_script_path = run_artifacts.script_path
         self.chipyard_model_build_script_path = build_artifacts.build_script_path
         self.chipyard_model_elf_path = build_artifacts.output_elf_path
@@ -3768,6 +5875,8 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
         )
         if self.chipyard_weights_blob_path is not None:
             self.additional_files.append(self.chipyard_weights_blob_path)
+        if self.chipyard_weights_manifest_path is not None:
+            self.additional_files.append(self.chipyard_weights_manifest_path)
         if build_artifacts.built_output_path is not None:
             self.additional_files.append(build_artifacts.built_output_path)
         output_code_log.info("Chipyard runner stub written to: %s", runner_path)
@@ -3783,6 +5892,11 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
             output_code_log.info(
                 "Chipyard weights blob written to: %s",
                 self.chipyard_weights_blob_path,
+            )
+        if self.chipyard_weights_manifest_path is not None:
+            output_code_log.info(
+                "Chipyard weights manifest written to: %s",
+                self.chipyard_weights_manifest_path,
             )
         output_code_log.info(
             "Chipyard model build script written to: %s",

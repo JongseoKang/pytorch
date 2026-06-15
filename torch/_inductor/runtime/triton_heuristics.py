@@ -704,6 +704,13 @@ class CachingAutotuner(KernelInterface):
                 options["waves_per_eu"] = compile_meta["waves_per_eu"]
             if "matrix_instr_nonkdim" in compile_meta:
                 options["matrix_instr_nonkdim"] = compile_meta["matrix_instr_nonkdim"]
+        if (
+            self.device_props.type == "cpu"
+            and torch._inductor.config.cpu_backend == "triton_chipyard"
+        ):
+            for key in ("gemmini_tile_i", "gemmini_tile_j", "gemmini_tile_k"):
+                if key in compile_meta:
+                    options[key] = compile_meta[key]
         compile_kwargs = {
             "target": target,
             "options": options,
@@ -2367,6 +2374,9 @@ def _reduction_configs(
                 num_stages=num_stages,
                 register_intensive=register_intensive,
             )
+
+    if inductor_meta.get("disable_reduction_split_configs"):
+        return [make_config(1, rnumel, register_intensive=register_intensive)]
 
     contiguous_config = make_config(
         1,
