@@ -5,7 +5,7 @@ import torch
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.rocm.ck_universal_gemm_template import CKGemmTemplate
 
-from .. import ir, lowering as L
+from .. import config, ir, lowering as L
 from ..select_algorithm import (
     autotune_select_algorithm,
     ExternKernelChoice,
@@ -35,6 +35,10 @@ log = logging.getLogger(__name__)
 aten = torch.ops.aten
 
 
+def _is_triton_chipyard_backend(layout) -> bool:
+    return layout.device.type == "cpu" and config.cpu_backend == "triton_chipyard"
+
+
 def _is_integer_bmm_dot_input(mat):
     return mat.get_dtype() in (torch.int8, torch.uint8, torch.int32)
 
@@ -53,6 +57,81 @@ def _is_large_block_for_cpu(m, n, k):
 
 bmm_template = TritonTemplate(
     name="bmm",
+    grid=bmm_grid,
+    source=r"""
+{{def_kernel("A", "B")}}
+    M = {{size("A", -2)}}
+    N = {{size("B", -1)}}
+    K = {{size("A", -1)}}
+
+    stride_aq = {{stride("A", 0)}}
+    stride_am = {{stride("A", 1)}}
+    stride_ak = {{stride("A", 2)}}
+
+    stride_bq = {{stride("B", 0)}}
+    stride_bk = {{stride("B", 1)}}
+    stride_bn = {{stride("B", 2)}}
+
+    # based on triton.ops.matmul
+    pid = tl.program_id(0)
+    grid_m = (M + BLOCK_M - 1) // BLOCK_M
+    grid_n = (N + BLOCK_N - 1) // BLOCK_N
+
+    # re-order program ID for better L2 performance
+    width = GROUP_M * grid_n
+    group_id = pid // width
+    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
+    pid_m = group_id * GROUP_M + (pid % group_size)
+    pid_n = (pid % width) // (group_size)
+    tl.assume(pid_m >= 0)
+    tl.assume(pid_n >= 0)
+
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if (stride_am == 1 and stride_ak == M) or (stride_am == K and stride_ak == 1):
+        ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
+    else:
+        ram = rm % M
+    if (stride_bk == 1 and stride_bn == K) or (stride_bk == N and stride_bn == 1):
+        rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
+    else:
+        rbn = rn % N
+
+    rk = tl.arange(0, BLOCK_K)
+
+    idx_q = tl.program_id(1)  # batch dimension for BMM
+    A = A + (ram[:, None] * stride_am + rk[None, :] * stride_ak + idx_q*stride_aq)
+    B = B + (rk[:, None] * stride_bk + rbn[None, :] * stride_bn + idx_q*stride_bq)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=ACC_TYPE)
+    for k in range(K, 0, -BLOCK_K):
+        if EVEN_K:
+            a = tl.load(A)
+            b = tl.load(B)
+        else:
+            a = tl.load(A, mask=rk[None, :] < k, other=0.)
+            b = tl.load(B, mask=rk[:, None] < k, other=0.)
+        acc += tl.dot(a, b, allow_tf32=ALLOW_TF32)
+        A += BLOCK_K * stride_ak
+        B += BLOCK_K * stride_bk
+
+    # rematerialize rm and rn to save registers
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    idx_q = tl.program_id(1)  # batch dimension for BMM
+    idx_m = rm[:, None]
+    idx_n = rn[None, :]
+    mask = (idx_m < M) & (idx_n < N)
+
+    # inductor generates a suffix
+    {{store_output(("idx_q", "idx_m", "idx_n"), "acc", "mask")}}
+""",
+    cache_codegen_enabled_for_template=True,
+)
+
+
+chipyard_bmm_template = TritonTemplate(
+    name="bmm_chipyard",
     grid=bmm_grid,
     source=r"""
 {{def_kernel("A", "B")}}
@@ -198,11 +277,12 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
         aten_func = aten_bmm.bind((mat1, mat2), layout)
 
     # options to tune from
-    integer_dot_inputs = _is_integer_bmm_dot_input(mat1) and _is_integer_bmm_dot_input(
-        mat2
-    )
-    cast_a_to_int8 = _is_integer_bmm_dot_input(mat1)
-    cast_b_to_int8 = _is_integer_bmm_dot_input(mat2)
+    chipyard_backend = _is_triton_chipyard_backend(layout)
+    integer_dot_inputs = chipyard_backend and _is_integer_bmm_dot_input(
+        mat1
+    ) and _is_integer_bmm_dot_input(mat2)
+    cast_a_to_int8 = chipyard_backend and _is_integer_bmm_dot_input(mat1)
+    cast_b_to_int8 = chipyard_backend and _is_integer_bmm_dot_input(mat2)
     choices = [aten_func] if use_aten_gemm_kernels() and not integer_dot_inputs else []
 
     device_type = ir.get_device_type(mat1)
@@ -215,6 +295,9 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
     if use_triton_template(layout, enable_int32=integer_dot_inputs):
         # TODO: add out_dtype support for Triton Template
         assert out_dtype is None, "out_dtype is not supported for Triton"
+        selected_bmm_template = (
+            chipyard_bmm_template if chipyard_backend else bmm_template
+        )
         for config in bmm_configs(
             m,
             n,
@@ -225,7 +308,7 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
                 None if integer_dot_inputs else dtype.itemsize,
             ),
         ):
-            bmm_template.maybe_append_choice(
+            selected_bmm_template.maybe_append_choice(
                 choices,
                 input_nodes=(mat1, mat2),
                 layout=layout,
@@ -296,10 +379,15 @@ def tuned_baddbmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
     bmm_configs = V.choices.get_base_mm_configs(device_type)
 
     if use_triton_template(layout):
+        selected_bmm_template = (
+            chipyard_bmm_template
+            if _is_triton_chipyard_backend(layout)
+            else bmm_template
+        )
         for config in bmm_configs(
             m, n, k, **mm_config_kwargs(device_type, _is_large_block_for_cpu)
         ):
-            bmm_template.maybe_append_choice(
+            selected_bmm_template.maybe_append_choice(
                 choices,
                 input_nodes=(inp, mat1, mat2),
                 layout=layout,

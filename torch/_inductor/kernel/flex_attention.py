@@ -1161,7 +1161,7 @@ chipyard_flex_attention_template = TritonTemplate(
 )
 
 
-def _use_flex_decoding(query, kv_indices, kernel_options, enable_gqa):
+def _use_flex_decoding(query, kv_indices, kernel_options, enable_gqa, *, chipyard=False):
     """Decide which kernel to use, return true if use flex decoding kernel.
     Note:
        Since the number of splits is calculated based of the the number of batch and head dims
@@ -1170,7 +1170,7 @@ def _use_flex_decoding(query, kv_indices, kernel_options, enable_gqa):
     """
     force_flex = kernel_options.get("FORCE_USE_FLEX_ATTENTION", False)
     short_query_length = V.graph.sizevars.evaluate_expr(
-        sympy.Lt(query.get_size()[-2], 32)
+        sympy.Lt(query.get_size()[-2], 32 if chipyard else 128)
     )
     non_zero_length = V.graph.sizevars.evaluate_expr(sympy.Gt(query.get_size()[-2], 0))
     static_batch = isinstance(query.get_size()[0], (int, sympy.Integer))
@@ -1864,9 +1864,7 @@ def lower_triton_template(
 
     dtype = query.get_dtype()
     head_dim = V.graph.sizevars.evaluate_static_shape(query.get_size()[-1])
-    configs = V.choices.get_flex_attention_fwd_configs(
-        head_dim, dtype, device_type=query.get_device().type
-    )
+    configs = V.choices.get_flex_attention_fwd_configs(head_dim, dtype)
 
     # Mark SPARSE_KV_BLOCK_SIZE & SPARSE_Q_BLOCK_SIZE as static shapes and add guards.
     SPARSE_KV_BLOCK_SIZE = V.graph.sizevars.evaluate_static_shape(SPARSE_KV_BLOCK_SIZE)
@@ -1876,15 +1874,8 @@ def lower_triton_template(
     # because they're implicitly added by the score_mod function
     # We do need to explicitly pass it in for autotuning though.
     original_kernel_options = kernel_options.copy()
-    qk_int_dot = _is_integer_flex_attention_dot_input(
-        query
-    ) and _is_integer_flex_attention_dot_input(key)
-    use_fp32_pv_dot = qk_int_dot or _is_integer_flex_attention_dot_input(value)
-    if qk_int_dot:
-        # Integer q/k must be scaled after tl.dot() so the dot can stay int8->int32.
-        original_kernel_options["PRESCALE_QK"] = False
-    original_kernel_options.setdefault("QK_INT_DOT", qk_int_dot)
-    original_kernel_options.setdefault("USE_FP32_PV_DOT", use_fp32_pv_dot)
+    original_kernel_options.setdefault("QK_INT_DOT", False)
+    original_kernel_options.setdefault("USE_FP32_PV_DOT", False)
     # Default config for warp specialization
     num_consumer_groups, num_buffers_warp_spec = 0, 0
 
@@ -2123,7 +2114,9 @@ def lower_chipyard(
     enable_gqa = V.graph.sizevars.evaluate_expr(
         sympy.Ne(query.get_size()[1], key.get_size()[1]),
     )
-    if _use_flex_decoding(query, kv_indices, kernel_options, enable_gqa):
+    if _use_flex_decoding(
+        query, kv_indices, kernel_options, enable_gqa, chipyard=True
+    ):
         return create_chipyard_flex_decoding_kernel(
             query,
             key,
@@ -3332,9 +3325,7 @@ def flex_attention_backward(*args, **kwargs):
 
     dtype = query.get_dtype()
     head_dim = V.graph.sizevars.evaluate_static_shape(query.get_size()[-1])
-    configs = V.choices.get_flex_attention_bwd_configs(
-        head_dim, dtype, device_type=query.get_device().type
-    )
+    configs = V.choices.get_flex_attention_bwd_configs(head_dim, dtype)
 
     # Default config for warp specialization
     num_consumer_groups, num_buffers_warp_spec = 0, 0

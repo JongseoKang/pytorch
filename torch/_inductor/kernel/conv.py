@@ -43,6 +43,10 @@ log = logging.getLogger(__name__)
 aten = torch.ops.aten
 
 
+def _is_triton_chipyard_backend(device_type: str) -> bool:
+    return device_type == "cpu" and config.cpu_backend == "triton_chipyard"
+
+
 @SymbolicGridFn
 def conv2d_grid(n, c, h, w, meta, *, cdiv):
     return (
@@ -125,14 +129,23 @@ LOOP_BODY_2D = """
             & (idx_x_w < IN_W)[:, None]
             & (idx_x_c < GROUP_IN_C)[None, :]
         )
+{% if CHIPYARD %}
         matrix_x = tl.load(x_ptrs, mask=mask_x, other={{OTHER_X}}){% if CAST_X_TO_INT8 %}.to(tl.int8){% endif %}
+{% else %}
+        matrix_x = tl.load(x_ptrs, mask=mask_x, other=0.0)
+{% endif %}
 
         w_ptrs = w_base + (
             (idx_x_c * stride_wc_in)[:, None] + (i * stride_wh) + (j * stride_ww)
         )
         mask_w = (idx_x_c[:, None] < GROUP_IN_C) & (idx_y_c[None, :] < GROUP_OUT_C)
+{% if CHIPYARD %}
         matrix_w = tl.load(w_ptrs, mask=mask_w, other={{OTHER_W}}){% if CAST_W_TO_INT8 %}.to(tl.int8){% endif %}
         acc = tl.dot(matrix_x, matrix_w, acc, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)
+{% else %}
+        matrix_w = tl.load(w_ptrs, mask=mask_w, other=0.0)
+        acc += tl.dot(matrix_x, matrix_w, allow_tf32=ALLOW_TF32)
+{% endif %}
 """
 
 """
@@ -186,7 +199,11 @@ conv2d_template = TritonTemplate(
         W + (group * stride_wc_out * GROUP_OUT_C + idx_y_c * stride_wc_out)[None, :]
     )
 
+{% if CHIPYARD %}
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=ACC_TYPE)
+{% else %}
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+{% endif %}
 
 {% if UNROLL %}
 {% for i in range(KERNEL_H) %}
@@ -332,15 +349,24 @@ LOOP_BODY_3D = """
             & (idx_x_w < IN_W)[:, None]
             & (idx_x_c < GROUP_IN_C)[None, :]
         )
+{% if CHIPYARD %}
         matrix_x = tl.load(x_ptrs, mask=mask_x, other={{OTHER_X}}){% if CAST_X_TO_INT8 %}.to(tl.int8){% endif %}
+{% else %}
+        matrix_x = tl.load(x_ptrs, mask=mask_x, other=0.0)
+{% endif %}
 
         w_ptrs = w_base + (
             (idx_x_c * stride_wc_in)[:, None] +
             (d * stride_wd) + (i * stride_wh) + (j * stride_ww)
         )
         mask_w = (idx_x_c[:, None] < GROUP_IN_C) & (idx_y_c[None, :] < GROUP_OUT_C)
+{% if CHIPYARD %}
         matrix_w = tl.load(w_ptrs, mask=mask_w, other={{OTHER_W}}){% if CAST_W_TO_INT8 %}.to(tl.int8){% endif %}
         acc = tl.dot(matrix_x, matrix_w, acc, allow_tf32=ALLOW_TF32, out_dtype=ACC_TYPE)
+{% else %}
+        matrix_w = tl.load(w_ptrs, mask=mask_w, other=0.0)
+        acc += tl.dot(matrix_x, matrix_w, allow_tf32=ALLOW_TF32)
+{% endif %}
 """
 
 conv3d_template = TritonTemplate(
@@ -395,7 +421,11 @@ conv3d_template = TritonTemplate(
         W + (group * stride_wc_out * GROUP_OUT_C + idx_y_c * stride_wc_out)[None, :]
     )
 
+{% if CHIPYARD %}
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=ACC_TYPE)
+{% else %}
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+{% endif %}
 
 {% if UNROLL %}
 {% for d in range(KERNEL_D) %}
@@ -502,13 +532,16 @@ def conv_layout(
         sizes = ir.convert_shape_to_inductor(output.size())
         stride = ir.convert_shape_to_inductor(output.stride())  # type: ignore[assignment]
 
+    device = x.get_device_or_error()
     output_dtype = (
         torch.int32
-        if _is_integer_conv_dot_input(x) and _is_integer_conv_dot_input(weight)
+        if _is_triton_chipyard_backend(device.type)
+        and _is_integer_conv_dot_input(x)
+        and _is_integer_conv_dot_input(weight)
         else x.get_dtype()
     )
     return ir.FixedLayout(
-        x.get_device_or_error(),
+        device,
         output_dtype,
         sizes,
         stride,
@@ -522,21 +555,23 @@ def channels_last_order(rank):
 
 
 def convert_1x1_conv_to_mm(x, weight, bias, *, stride, padding):
-    # Special case for 1x1 convolution: convert it into a matmul over the
-    # sampled spatial positions after applying symmetric padding and stride.
+    # Special case for 1x1 convolution: convert it into a matmul.
+    chipyard_backend = _is_triton_chipyard_backend(x.get_device_or_error().type)
     rank = len(weight.get_size())
     for _ in range(rank - 2):
         weight = L[aten.squeeze](weight, dim=-1)
     weight = L[aten.permute](weight, [1, 0])
-    weight = ir.ExternKernel.require_contiguous(weight)
 
-    if any(padding):
+    if chipyard_backend:
+        weight = ir.ExternKernel.require_contiguous(weight)
+
+    if chipyard_backend and any(padding):
         pad = []
         for amount in reversed(padding):
             pad.extend([amount, amount])
         x = L[aten.constant_pad_nd](x, pad, 0)
 
-    for dim, step in enumerate(stride, start=2):
+    for dim, step in enumerate(stride if chipyard_backend else (), start=2):
         if step != 1:
             x = L[aten.slice](x, dim=dim, step=step)
 
@@ -546,6 +581,17 @@ def convert_1x1_conv_to_mm(x, weight, bias, *, stride, padding):
     x = L[aten.permute](x, x_permute)
     *sizes, in_chan = x.get_size()
     x = L[aten.reshape](x, [sympy_product(sizes), in_chan])
+
+    if not chipyard_backend:
+        if bias is None:
+            result = L[aten.mm](x, weight)
+        else:
+            result = L[aten.addmm](bias, x, weight)
+        result = L[aten.reshape](result, [*sizes, -1])
+        result_permute = list(range(rank))
+        result_permute.insert(1, result_permute.pop(-1))
+        return L[aten.permute](result, result_permute)
+
     # Materialize the 2D view so backends that lower mm inputs as raw pointers
     # do not reinterpret the original NCHW storage.
     x = L[aten.clone](x)
@@ -744,9 +790,30 @@ def convolution(
     is_strict_depthwise = _is_strict_depthwise_conv2d(
         x, out_chan=out_chan, in_chan=in_chan, ndim=ndim, groups=groups
     )
+    chipyard_backend = _is_triton_chipyard_backend(device_type)
+
+    def channels_last_conv():
+        if V.graph.layout_opt and ndim == 2:
+            return True
+
+        layout = conv_layout(x, weight, None, **kwargs)
+        req_stride_order = ir.get_stride_order(
+            V.graph.sizevars.size_hints(layout.stride)
+        )
+        return req_stride_order == ir.NHWC_STRIDE_ORDER
+
+    autotuning_gemm = config.max_autotune or config.max_autotune_gemm
 
     if (
-        is_ones(kernel_shape)
+        (
+            chipyard_backend
+            or config.conv_1x1_as_mm
+            or (autotuning_gemm and channels_last_conv())
+        )
+        and is_ones(kernel_shape)
+        and (chipyard_backend or is_ones(stride))
+        and (chipyard_backend or is_zeros(padding))
+        and (chipyard_backend or is_ones(dilation))
         and not transposed
         and is_zeros(output_padding)
         and groups == 1
@@ -754,29 +821,26 @@ def convolution(
     ):
         return convert_1x1_conv_to_mm(x, weight, bias, stride=stride, padding=padding)
 
-    if (
-        ndim == 2
-        and not is_ones(kernel_shape)
-        and not transposed
-        and is_zeros(output_padding)
-        and not is_strict_depthwise
-        and False
-    ):
-        # The im2col path lowers through mm/addmm/bmm, which already support
-        # integer dot inputs via the int32-accumulating GEMM templates.
-        return convert_conv2d_to_im2col_mm(
-            x,
-            weight,
-            bias,
-            stride=stride,
-            padding=padding,
-            dilation=dilation,
-            groups=groups,
-        )
+    # if (
+    #     ndim == 2
+    #     and not is_ones(kernel_shape)
+    #     and not transposed
+    #     and is_zeros(output_padding)
+    #     and not is_strict_depthwise
+    # ):
+    #     # The im2col path lowers through mm/addmm/bmm, which already support
+    #     # integer dot inputs via the int32-accumulating GEMM templates.
+    #     return convert_conv2d_to_im2col_mm(
+    #         x,
+    #         weight,
+    #         bias,
+    #         stride=stride,
+    #         padding=padding,
+    #         dilation=dilation,
+    #         groups=groups,
+    #     )
 
-    if bias is not None and (
-        device_type != "cpu" or config.cpu_backend == "triton_chipyard"
-    ):
+    if bias is not None and (device_type != "cpu" or chipyard_backend):
         # Peel off the bias when the backend is faster or only correct without it.
         # Triton chipyard conv templates only take X/W inputs, so bias must be
         # applied as a separate pointwise add.
@@ -825,11 +889,11 @@ def convolution(
         V.graph.sizevars.evaluate_static_shapes(bias.get_size())
 
     choices = []
-    int8_accum_conv = _is_integer_conv_dot_input(x) and _is_integer_conv_dot_input(
-        weight
-    )
-    cast_x_to_int8 = _is_integer_conv_dot_input(x)
-    cast_w_to_int8 = _is_integer_conv_dot_input(weight)
+    int8_accum_conv = chipyard_backend and _is_integer_conv_dot_input(
+        x
+    ) and _is_integer_conv_dot_input(weight)
+    cast_x_to_int8 = chipyard_backend and _is_integer_conv_dot_input(x)
+    cast_w_to_int8 = chipyard_backend and _is_integer_conv_dot_input(weight)
 
     if torch._inductor.utils._use_conv_autotune_backend("ATEN") and not int8_accum_conv:
         choices = [
@@ -841,19 +905,30 @@ def convolution(
             )
         ]
 
-    if (
-        torch._inductor.utils._use_conv_autotune_backend("TRITON")
-        and (
+    triton_template_ok = (
+        (
             use_triton_template(layout, enable_int32=True)
             if int8_accum_conv
             else use_triton_template(layout, enable_int8=True)
         )
+        if chipyard_backend
+        else use_triton_template(layout)
+    )
+    channel_check = (
+        V.graph.sizevars.statically_known_equals(in_chan * groups, x.get_size()[1])
+        if chipyard_backend
+        else V.graph.sizevars.statically_known_equals(in_chan, x.get_size()[1])
+    )
+
+    if (
+        torch._inductor.utils._use_conv_autotune_backend("TRITON")
+        and triton_template_ok
         # templates only support these:
         and is_ones(dilation)
         and not transposed
         and is_zeros(output_padding)
         # there are some odd models where this check fails (e.g. shufflenet_v2_x1_0)
-        and V.graph.sizevars.statically_known_equals(in_chan * groups, x.get_size()[1])  # type: ignore[arg-type]
+        and channel_check  # type: ignore[arg-type]
     ):
         if (
             is_ones(kernel_shape)
@@ -872,7 +947,7 @@ def convolution(
             **mm_config_kwargs(device_type, _is_large_block_for_cpu),
         ):
             if ndim == 2:
-                if is_strict_depthwise:
+                if chipyard_backend and is_strict_depthwise:
                     depthwise_conv2d_template.maybe_append_choice(
                         choices,
                         input_nodes=(x, weight),
@@ -910,6 +985,7 @@ def convolution(
                         #               https://github.com/triton-lang/triton/issues/1254
                         UNROLL=is_ones(kernel_shape),
                         ALLOW_TF32=torch.backends.cudnn.allow_tf32,
+                        CHIPYARD=chipyard_backend,
                         CAST_X_TO_INT8=cast_x_to_int8,
                         CAST_W_TO_INT8=cast_w_to_int8,
                         OTHER_X=_conv_masked_load_other_value(x),
@@ -938,6 +1014,7 @@ def convolution(
                     #               https://github.com/triton-lang/triton/issues/1254
                     UNROLL=is_ones(kernel_shape),
                     ALLOW_TF32=torch.backends.cudnn.allow_tf32,
+                    CHIPYARD=chipyard_backend,
                     CAST_X_TO_INT8=cast_x_to_int8,
                     CAST_W_TO_INT8=cast_w_to_int8,
                     OTHER_X=_conv_masked_load_other_value(x),
@@ -960,6 +1037,7 @@ def convolution(
         )
     if (
         len(choices) == 0
+        and chipyard_backend
         and is_strict_depthwise
         and ndim == 2
         and not is_ones(kernel_shape)

@@ -609,9 +609,7 @@ def create_flex_decoding_kernel(*args, **kwargs):
     choices: list[Any] = []
     dtype = key.get_dtype()
     head_dim = V.graph.sizevars.evaluate_static_shape(key.get_size()[-1])
-    configs = V.choices.get_flex_decode_configs(
-        head_dim, dtype, device_type=query.get_device().type
-    )
+    configs = V.choices.get_flex_decode_configs(head_dim, dtype)
 
     # TODO: fix autotuning.
 
