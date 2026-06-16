@@ -5069,6 +5069,7 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
             "};",
             "",
             "struct RunnerOptions {",
+            "  bool no_output = false;",
             "};",
             "",
             f"constexpr std::size_t kChipyardPlannedSteps = {len(self.chipyard_plan)};",
@@ -5632,10 +5633,6 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 )
             execute_model_epilogue_lines.extend(
                 [
-                    "    int output_status = store_external_blob(outputs_path, state.output_blob);",
-                    "    if (output_status != 0) {",
-                    "      return -1;",
-                    "    }",
                     "  }",
                 ]
             )
@@ -5644,6 +5641,20 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 [
                     "  (void)outputs_path;",
                     "  (void)capture_outputs;",
+                ]
+            )
+
+        store_output_blob_lines: list[str] = []
+        if outputs:
+            store_output_blob_lines.extend(
+                [
+                    "  if (!state.options.no_output) {",
+                    "    int output_status = store_external_blob(outputs_path, state.output_blob);",
+                    "    if (output_status != 0) {",
+                    "      reset_runner_state_buffers(state);",
+                    "      return -1;",
+                    "    }",
+                    "  }",
                 ]
             )
 
@@ -5739,7 +5750,7 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
         if outputs:
             runner_lines.extend(
                 [
-                    "  if (outputs_path == nullptr) {",
+                    "  if (!state.options.no_output && outputs_path == nullptr) {",
                     "    reset_runner_state_buffers(state);",
                     "    return -1;",
                     "  }",
@@ -5778,7 +5789,7 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 "    int model_status = run_model(",
                 "        state,",
                 "        outputs_path,",
-                "        model_run + 1 == kChipyardModelRepeatCount,",
+                "        (model_run + 1 == kChipyardModelRepeatCount) && !state.options.no_output,",
                 "        &model_kernel_cycles,",
                 "        &kernel_cycle_stats);",
                 "    const std::uint64_t full_model_cycles =",
@@ -5821,6 +5832,7 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 "      full_model_cycles_samples,",
                 "      model_kernel_cycles_sum);",
                 "  chipyard_close_log_files(state);",
+                *store_output_blob_lines,
                 "  reset_runner_state_buffers(state);",
                 "  return 0;",
                 "}",
@@ -5837,6 +5849,10 @@ class ChipyardWrapperCodegen(PythonWrapperCodegen):
                 "      continue;",
                 "    }",
                 '    if (arg != nullptr && std::strcmp(arg, "--log-kernels") == 0) {',
+                "      continue;",
+                "    }",
+                '    if (arg != nullptr && std::strcmp(arg, "--no-output") == 0) {',
+                "      options.no_output = true;",
                 "      continue;",
                 "    }",
                 "    if (positional_count >= 3) {",
