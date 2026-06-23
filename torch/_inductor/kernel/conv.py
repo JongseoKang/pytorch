@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Optional, TYPE_CHECKING, TypedDict
 
 import torch
@@ -45,6 +46,15 @@ aten = torch.ops.aten
 
 def _is_triton_chipyard_backend(device_type: str) -> bool:
     return device_type == "cpu" and config.cpu_backend == "triton_chipyard"
+
+
+def _use_im2col_mm() -> bool:
+    return os.environ.get("TORCHINDUCTOR_IM2COL_MM", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 @SymbolicGridFn
@@ -821,24 +831,25 @@ def convolution(
     ):
         return convert_1x1_conv_to_mm(x, weight, bias, stride=stride, padding=padding)
 
-    # if (
-    #     ndim == 2
-    #     and not is_ones(kernel_shape)
-    #     and not transposed
-    #     and is_zeros(output_padding)
-    #     and not is_strict_depthwise
-    # ):
-    #     # The im2col path lowers through mm/addmm/bmm, which already support
-    #     # integer dot inputs via the int32-accumulating GEMM templates.
-    #     return convert_conv2d_to_im2col_mm(
-    #         x,
-    #         weight,
-    #         bias,
-    #         stride=stride,
-    #         padding=padding,
-    #         dilation=dilation,
-    #         groups=groups,
-    #     )
+    if (
+        _use_im2col_mm()
+        and ndim == 2
+        and not is_ones(kernel_shape)
+        and not transposed
+        and is_zeros(output_padding)
+        and not is_strict_depthwise
+    ):
+        # The im2col path lowers through mm/addmm/bmm, which already support
+        # integer dot inputs via the int32-accumulating GEMM templates.
+        return convert_conv2d_to_im2col_mm(
+            x,
+            weight,
+            bias,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+        )
 
     if bias is not None and (device_type != "cpu" or chipyard_backend):
         # Peel off the bias when the backend is faster or only correct without it.

@@ -10,7 +10,7 @@ from ...codecache import cache_dir, get_path, write, write_atomic
 
 
 def chipyard_dump_path() -> Optional[str]:
-    dump_path = os.environ.get("TRITON_CHIPYARD_DUMP_PATH", "").strip()
+    dump_path = os.environ.get("PYTORCH_CHIPYARD_DUMP_PATH", "").strip()
     if not dump_path:
         return None
     os.makedirs(dump_path, exist_ok=True)

@@ -22,6 +22,8 @@ def emit_chipyard_run_artifacts(
     output_elf_path: str,
     weights_blob_path: Optional[str],
 ) -> ChipyardRunArtifacts:
+    del build_script_path, output_elf_path, weights_blob_path
+
     model_spec_path = chipyard_named_write(
         json.dumps(
             dict(model_spec),
@@ -29,107 +31,63 @@ def emit_chipyard_run_artifacts(
         ),
         "model_spec.json",
     )
-    script_source = f"""\
+    script_source = """\
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import pathlib
-import shlex
-import subprocess
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
-from torch._inductor.codegen.chipyard.chipyard_input_packer import (
-    prepare_chipyard_named_inputs,
-    write_chipyard_inputs_bin,
-)
-from torch._inductor.codegen.chipyard.chipyard_output_unpacker import (
-    read_chipyard_outputs_bin,
-)
 
 
-_RUN_DIR = pathlib.Path(__file__).resolve().parent
-
-
-def _get_spike_isa() -> str:
-    return os.getenv("TRITON_CHIPYARD_SPIKE_ISA", "").strip()
-
-
-def _get_spike_varch() -> str:
-    return os.getenv("TRITON_CHIPYARD_SPIKE_VARCH", "").strip()
-
-
-def _co_located_artifact_path(path: str | None) -> str | None:
-    if not path:
-        return None
-    candidate = pathlib.Path(path)
-    if candidate.is_absolute():
-        return str(candidate)
-    return str(_RUN_DIR / candidate.name)
-
-
-MODEL_SPEC_PATH = _co_located_artifact_path({model_spec_path!r})
-BUILD_SCRIPT_PATH = _co_located_artifact_path({build_script_path!r})
-MODEL_ELF_PATH = _co_located_artifact_path({output_elf_path!r})
-WEIGHTS_BLOB_PATH = _co_located_artifact_path({weights_blob_path!r})
-INPUTS_BIN_PATH = str(_RUN_DIR / "input.bin")
-OUTPUTS_BIN_PATH = str(_RUN_DIR / "output.bin")
+_ARTIFACT_DIR = pathlib.Path(__file__).resolve().parent
+MODEL_SPEC_PATH = _ARTIFACT_DIR / "model_spec.json"
+INPUTS_BIN_PATH = _ARTIFACT_DIR / "input.bin"
+OUTPUTS_BIN_PATH = _ARTIFACT_DIR / "output.bin"
 
 
 def _load_model_spec() -> dict[str, Any]:
-    if MODEL_SPEC_PATH is None:
-        raise FileNotFoundError("Chipyard model spec path is not configured")
-    with open(MODEL_SPEC_PATH, "r", encoding="utf-8") as handle:
+    with MODEL_SPEC_PATH.open("r", encoding="utf-8") as handle:
         return json.load(handle)
 
 
 MODEL_SPEC = _load_model_spec()
 
 
-def _normalize_inputs(inputs: Any):
-    if isinstance(inputs, dict):
-        return inputs
-    if isinstance(inputs, (list, tuple)):
-        return tuple(inputs)
-    return (inputs,)
-
-
 def _buffer_plan_map() -> dict[str, dict[str, Any]]:
     buffers = MODEL_SPEC.get("buffers", [])
     if not isinstance(buffers, list):
-        return {{}}
-    return {{
+        return {}
+    return {
         str(buffer["name"]): buffer
         for buffer in buffers
         if isinstance(buffer, dict) and "name" in buffer
-    }}
+    }
 
 
-def _input_name_order(inputs: tuple[Any, ...]) -> list[str]:
-    input_order = MODEL_SPEC.get("graph_input_order", [])
-    if isinstance(input_order, list) and len(inputs) == len(input_order):
-        return [str(name) for name in input_order]
+def _input_plans() -> list[dict[str, Any]]:
+    inputs = MODEL_SPEC.get("inputs", [])
+    if not isinstance(inputs, list):
+        raise TypeError("model_spec.json does not contain a valid inputs list")
+    return [entry for entry in inputs if isinstance(entry, dict)]
 
-    tensor_inputs = MODEL_SPEC.get("inputs", [])
-    tensor_input_names = [
-        str(entry["name"])
-        for entry in tensor_inputs
-        if isinstance(entry, dict) and "name" in entry
-    ]
-    if len(inputs) == len(tensor_input_names):
-        return tensor_input_names
-    raise ValueError(
-        "Could not map positional inputs to the Chipyard model spec. "
-        f"Got {{len(inputs)}} args."
-    )
+
+def _output_plans() -> list[dict[str, Any]]:
+    outputs = MODEL_SPEC.get("outputs", [])
+    if not isinstance(outputs, list):
+        raise TypeError("model_spec.json does not contain a valid outputs list")
+    return [entry for entry in outputs if isinstance(entry, dict)]
 
 
 def _parse_torch_dtype(dtype_name: str) -> torch.dtype:
     attr = dtype_name.split(".")[-1]
     dtype = getattr(torch, attr, None)
     if not isinstance(dtype, torch.dtype):
-        raise ValueError(f"Unsupported torch dtype string: {{dtype_name}}")
+        raise ValueError(f"Unsupported torch dtype string: {dtype_name}")
     return dtype
 
 
@@ -148,41 +106,74 @@ def _required_storage_size(
     return max_index + 1
 
 
-def _pack_input_tensor(name: str, value: Any) -> Any:
+def _normalize_named_inputs(inputs: Any) -> dict[str, Any]:
+    if isinstance(inputs, Mapping):
+        return {str(name): value for name, value in inputs.items()}
+
+    if isinstance(inputs, torch.Tensor):
+        positional_inputs = (inputs,)
+    elif isinstance(inputs, Sequence) and not isinstance(inputs, (str, bytes, bytearray)):
+        positional_inputs = tuple(inputs)
+    else:
+        positional_inputs = (inputs,)
+
+    graph_input_order = MODEL_SPEC.get("graph_input_order", [])
+    if isinstance(graph_input_order, list) and len(positional_inputs) == len(graph_input_order):
+        return {
+            str(name): value
+            for name, value in zip(graph_input_order, positional_inputs)
+        }
+
+    input_names = [str(entry["name"]) for entry in _input_plans() if "name" in entry]
+    if len(positional_inputs) == len(input_names):
+        return {
+            name: value
+            for name, value in zip(input_names, positional_inputs)
+        }
+
+    raise ValueError(
+        "Could not map positional inputs to model_spec.json. "
+        f"Got {len(positional_inputs)} input(s), graph_input_order has "
+        f"{len(graph_input_order) if isinstance(graph_input_order, list) else 0}, "
+        f"inputs has {len(input_names)}."
+    )
+
+
+def _materialize_input_tensor(
+    *,
+    name: str,
+    value: Any,
+    input_plan: dict[str, Any],
+    buffer_plan: dict[str, Any],
+) -> torch.Tensor:
     if not isinstance(value, torch.Tensor):
-        return value
+        raise TypeError(f"Input {name!r} must be a torch.Tensor, got {type(value)}")
 
-    buffer_plan = _buffer_plan_map().get(name)
-    if buffer_plan is None:
-        return value
-
-    expected_dtype_name = str(buffer_plan.get("dtype", value.dtype))
-    expected_dtype = _parse_torch_dtype(expected_dtype_name)
+    expected_dtype = _parse_torch_dtype(str(buffer_plan.get("dtype", value.dtype)))
     expected_size = [int(x) for x in buffer_plan.get("size_hint", list(value.shape))]
-    expected_stride = [int(x) for x in buffer_plan.get("stride_hint", list(value.stride()))]
+    expected_stride = [
+        int(x) for x in buffer_plan.get("stride_hint", list(value.stride()))
+    ]
     expected_storage_offset = int(buffer_plan.get("layout_offset_hint", 0))
 
     tensor = value.detach().to(device="cpu", dtype=expected_dtype)
     if list(tensor.shape) != expected_size:
         raise ValueError(
-            f"Input {{name!r}} size mismatch: expected {{expected_size}}, got {{list(tensor.shape)}}"
+            f"Input {name!r} size mismatch: expected {expected_size}, "
+            f"got {list(tensor.shape)}"
         )
-
-    if (
-        list(tensor.stride()) == expected_stride
-        and int(tensor.storage_offset()) == expected_storage_offset
-    ):
-        return tensor
-
-    if not expected_size:
-        return tensor.reshape(())
+    if len(expected_stride) != len(expected_size):
+        raise ValueError(
+            f"Input {name!r} has invalid stride plan: {expected_stride} "
+            f"for size {expected_size}"
+        )
 
     storage_size = _required_storage_size(
         expected_size,
         expected_stride,
         expected_storage_offset,
     )
-    storage = torch.empty(max(storage_size, 0), dtype=expected_dtype, device="cpu")
+    storage = torch.zeros(max(storage_size, 0), dtype=expected_dtype, device="cpu")
     packed = torch.as_strided(
         storage,
         size=expected_size,
@@ -190,192 +181,208 @@ def _pack_input_tensor(name: str, value: Any) -> Any:
         storage_offset=expected_storage_offset,
     )
     packed.copy_(tensor.contiguous())
+
+    expected_nbytes = int(input_plan.get("nbytes", 0))
+    actual_nbytes = packed.untyped_storage().nbytes()
+    if actual_nbytes != expected_nbytes:
+        raise ValueError(
+            f"Input {name!r} storage byte size mismatch: expected "
+            f"{expected_nbytes}, got {actual_nbytes}"
+        )
     return packed
 
 
-def _prepare_inputs(inputs: Any):
-    return prepare_chipyard_named_inputs(
-        MODEL_SPEC,
-        _normalize_inputs(inputs),
-        pack_input_fn=_pack_input_tensor,
+def _tensor_storage_bytes(tensor: torch.Tensor) -> bytes:
+    if tensor.is_mkldnn:
+        raise TypeError("mkldnn tensors are not supported")
+
+    storage = tensor.detach().untyped_storage()
+    if tensor.device.type != "cpu":
+        storage = storage.cpu()
+
+    nbytes = storage.nbytes()
+    if nbytes == 0:
+        return b""
+
+    raw_array = ctypes.cast(
+        storage.data_ptr(),
+        ctypes.POINTER(ctypes.c_ubyte * nbytes),
     )
+    return bytes(raw_array.contents)
 
 
-def _chipyard_env_path() -> str:
-    env_path = os.environ.get("CHIPYARD_ENV_PATH", "").strip()
-    if env_path:
-        return env_path
-    build_script = pathlib.Path(BUILD_SCRIPT_PATH).resolve()
-    for parent in build_script.parents:
-        candidate = parent / "chipyard" / "env.sh"
-        if candidate.exists():
-            return str(candidate)
-    raise FileNotFoundError(
-        "CHIPYARD_ENV_PATH is not set and chipyard/env.sh could not be inferred"
-    )
-
-
-def _default_weights_blob_path() -> str | None:
-    candidate = pathlib.Path(__file__).resolve().with_name("weights.bin")
-    if candidate.exists():
-        return str(candidate)
-    return None
-
-
-def _resolved_weights_blob_path(weights_path: str | os.PathLike[str] | None = None) -> str:
-    if weights_path is not None:
-        return os.fspath(weights_path)
-    candidate = WEIGHTS_BLOB_PATH or _default_weights_blob_path()
-    if candidate:
-        return candidate
-    raise FileNotFoundError("Chipyard weights blob path is not configured")
-
-
-def _run_in_chipyard_env(argv: list[str]) -> None:
-    env_path = _chipyard_env_path()
-    shell_cmd = (
-        'source "$(conda info --base)/etc/profile.d/conda.sh"'
-        + " && source "
-        + shlex.quote(env_path)
-        + " && exec "
-        + " ".join(shlex.quote(str(arg)) for arg in argv)
-    )
-    subprocess.check_call(["bash", "-lc", shell_cmd])
-
-
-def _ensure_model_elf() -> str:
-    if not os.path.exists(MODEL_ELF_PATH):
-        build_env = os.environ.copy()
-        build_env.setdefault("CHIPYARD_ENV_PATH", _chipyard_env_path())
-        subprocess.check_call(["bash", BUILD_SCRIPT_PATH], env=build_env)
-    if not os.path.exists(MODEL_ELF_PATH):
-        raise FileNotFoundError(f"Chipyard model ELF was not produced: {{MODEL_ELF_PATH}}")
-    return MODEL_ELF_PATH
-
-
-def _spike_command(model_elf_path: str, inputs_path: str, weights_path: str, outputs_path: str) -> list[str]:
-    argv = [
-        "spike",
-        "-m8192",
-        "--extension=gemmini",
-        "pk",
-        model_elf_path,
-        inputs_path,
-        weights_path,
-        outputs_path,
-    ]
-    if isa := _get_spike_isa():
-        argv.insert(2, f"--isa={{isa}}")
-    if varch := _get_spike_varch():
-        insert_at = 3 if isa else 2
-        argv.insert(insert_at, f"--varch={{varch}}")
-    return argv
-
-
-def write_inputs_bin(inputs: Any, output_path: str | os.PathLike[str] | None = None) -> str:
-    prepared_inputs = _prepare_inputs(inputs)
-    resolved_output_path = os.fspath(output_path) if output_path is not None else INPUTS_BIN_PATH
-    write_chipyard_inputs_bin(MODEL_SPEC, prepared_inputs, output_path=resolved_output_path)
-    return resolved_output_path
-
-
-def run_prepared_inputs(
-    input_path: str | os.PathLike[str] | None = None,
+def write_inputs_bin(
+    inputs: Any,
     output_path: str | os.PathLike[str] | None = None,
-    weights_path: str | os.PathLike[str] | None = None,
 ) -> str:
-    model_elf_path = _ensure_model_elf()
-    resolved_input_path = os.fspath(input_path) if input_path is not None else INPUTS_BIN_PATH
-    resolved_output_path = os.fspath(output_path) if output_path is not None else OUTPUTS_BIN_PATH
-    resolved_weights_path = _resolved_weights_blob_path(weights_path)
-    _run_in_chipyard_env(
-        _spike_command(
-            model_elf_path,
-            resolved_input_path,
-            resolved_weights_path,
-            resolved_output_path,
+    resolved_output_path = pathlib.Path(output_path) if output_path is not None else INPUTS_BIN_PATH
+    resolved_output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    named_inputs = _normalize_named_inputs(inputs)
+    buffer_plans = _buffer_plan_map()
+    input_plans = _input_plans()
+    total_input_bytes = int(
+        MODEL_SPEC.get(
+            "total_input_bytes",
+            max(
+                (
+                    int(entry.get("offset", 0)) + int(entry.get("nbytes", 0))
+                    for entry in input_plans
+                ),
+                default=0,
+            ),
         )
     )
-    return resolved_output_path
+
+    with resolved_output_path.open("wb") as output_file:
+        if total_input_bytes > 0:
+            output_file.seek(total_input_bytes - 1)
+            output_file.write(b"\\0")
+
+        for input_plan in input_plans:
+            name = str(input_plan["name"])
+            if name not in named_inputs:
+                raise KeyError(f"Missing tensor input {name!r}")
+            packed = _materialize_input_tensor(
+                name=name,
+                value=named_inputs[name],
+                input_plan=input_plan,
+                buffer_plan=buffer_plans.get(name, {}),
+            )
+            output_file.seek(int(input_plan.get("offset", 0)))
+            output_file.write(_tensor_storage_bytes(packed))
+
+    return str(resolved_output_path)
 
 
-def read_outputs_bin(output_path: str | os.PathLike[str] | None = None):
-    resolved_output_path = os.fspath(output_path) if output_path is not None else OUTPUTS_BIN_PATH
-    outputs = read_chipyard_outputs_bin(MODEL_SPEC, resolved_output_path)
+def _tensor_from_storage_bytes(
+    storage_bytes: bytes,
+    buffer_plan: dict[str, Any],
+    *,
+    record_kind: str,
+) -> torch.Tensor:
+    dtype = _parse_torch_dtype(str(buffer_plan.get("dtype", "torch.float32")))
+    size_hint = [int(x) for x in buffer_plan.get("size_hint", [])]
+    stride_hint = [int(x) for x in buffer_plan.get("stride_hint", [])]
+    storage_offset = int(buffer_plan.get("layout_offset_hint", 0))
+
+    if len(stride_hint) != len(size_hint):
+        raise ValueError(
+            f"{record_kind} buffer plan has invalid stride_hint: {buffer_plan}"
+        )
+
+    byte_buffer = bytearray(storage_bytes)
+    if not byte_buffer:
+        return torch.empty(size_hint, dtype=dtype)
+
+    base = torch.frombuffer(memoryview(byte_buffer), dtype=dtype)
+    return torch.as_strided(base, size_hint, stride_hint, storage_offset).clone()
+
+
+def _read_bin_records(
+    *,
+    path: pathlib.Path,
+    plans: list[dict[str, Any]],
+    record_kind: str,
+) -> list[tuple[str, torch.Tensor]]:
+    blob = path.read_bytes()
+    buffer_plans = _buffer_plan_map()
+    records: list[tuple[str, torch.Tensor]] = []
+
+    for plan in plans:
+        name = str(plan["name"])
+        offset = int(plan.get("offset", 0))
+        nbytes = int(plan.get("nbytes", 0))
+        chunk = blob[offset : offset + nbytes]
+        if len(chunk) != nbytes:
+            raise ValueError(
+                f"{record_kind} {name!r} byte size mismatch: expected {nbytes}, "
+                f"got {len(chunk)}"
+            )
+        buffer_plan = buffer_plans.get(name)
+        if buffer_plan is None:
+            raise KeyError(f"Missing buffer plan for {record_kind} {name!r}")
+        records.append(
+            (
+                name,
+                _tensor_from_storage_bytes(
+                    chunk,
+                    buffer_plan,
+                    record_kind=record_kind,
+                ),
+            )
+        )
+    return records
+
+
+def _ordered_input_names() -> list[str]:
+    input_names = [str(entry["name"]) for entry in _input_plans() if "name" in entry]
+    graph_input_order = MODEL_SPEC.get("graph_input_order", [])
+    if not isinstance(graph_input_order, list):
+        return input_names
+
+    available = set(input_names)
+    ordered = [str(name) for name in graph_input_order if str(name) in available]
+    ordered.extend(name for name in input_names if name not in set(ordered))
+    return ordered
+
+
+def read_named_inputs_bin(
+    input_path: str | os.PathLike[str] | None = None,
+) -> dict[str, torch.Tensor]:
+    resolved_input_path = pathlib.Path(input_path) if input_path is not None else INPUTS_BIN_PATH
+    return dict(
+        _read_bin_records(
+            path=resolved_input_path,
+            plans=_input_plans(),
+            record_kind="Input",
+        )
+    )
+
+
+def read_inputs_bin(
+    input_path: str | os.PathLike[str] | None = None,
+    *,
+    named: bool = False,
+):
+    named_inputs = read_named_inputs_bin(input_path)
+    if named:
+        return named_inputs
+
+    ordered_inputs = [
+        named_inputs[name]
+        for name in _ordered_input_names()
+        if name in named_inputs
+    ]
+    if len(ordered_inputs) == 1:
+        return ordered_inputs[0]
+    return tuple(ordered_inputs)
+
+
+def read_outputs_bin(
+    output_path: str | os.PathLike[str] | None = None,
+):
+    resolved_output_path = pathlib.Path(output_path) if output_path is not None else OUTPUTS_BIN_PATH
+    outputs = [
+        tensor
+        for _name, tensor in _read_bin_records(
+            path=resolved_output_path,
+            plans=_output_plans(),
+            record_kind="Output",
+        )
+    ]
+
     if len(outputs) == 1:
         return outputs[0]
-    return outputs
+    return tuple(outputs)
 
 
-def model(
-    inputs: Any,
-    *,
-    input_path: str | os.PathLike[str] | None = None,
-    output_path: str | os.PathLike[str] | None = None,
-    weights_path: str | os.PathLike[str] | None = None,
-):
-    resolved_input_path = write_inputs_bin(inputs, output_path=input_path)
-    resolved_output_path = run_prepared_inputs(
-        input_path=resolved_input_path,
-        output_path=output_path,
-        weights_path=weights_path,
-    )
-    return read_outputs_bin(resolved_output_path)
-
-
-def example_inputs():
-    # Edit this function to write the exact tensor values you want into input.bin.
-    tensor_inputs = MODEL_SPEC.get("inputs", [])
-    if not isinstance(tensor_inputs, list):
-        raise TypeError("Chipyard model spec does not contain a valid inputs list")
-
-    prepared = []
-    for input_plan in tensor_inputs:
-        if not isinstance(input_plan, dict):
-            continue
-        name = str(input_plan["name"])
-        buffer_plan = _buffer_plan_map().get(name, {{}})
-        dtype = _parse_torch_dtype(str(buffer_plan.get("dtype", "torch.float32")))
-        size_hint = [int(x) for x in buffer_plan.get("size_hint", [])]
-        base = torch.zeros(size_hint, dtype=dtype) if size_hint else torch.zeros((), dtype=dtype)
-        prepared.append(_pack_input_tensor(name, base))
-
-    if not prepared:
-        raise RuntimeError("No tensor inputs described in the Chipyard model spec")
-    if len(prepared) == 1:
-        return prepared[0]
-    return tuple(prepared)
-
-
-def _print_outputs(outputs: Any) -> None:
-    if isinstance(outputs, torch.Tensor):
-        print(f"[result] output_shape={{tuple(outputs.shape)}}")
-        print(f"[result] output_dtype={{outputs.dtype}}")
-        print(f"[result] output_tensor=\\n{{outputs}}")
-        return
-
-    for index, output in enumerate(outputs):
-        print(f"[result] output{{index}}_shape={{tuple(output.shape)}}")
-        print(f"[result] output{{index}}_dtype={{output.dtype}}")
-        print(f"[result] output{{index}}_tensor=\\n{{output}}")
-
-
-def main() -> None:
-    torch.set_printoptions(precision=6, sci_mode=False, linewidth=120)
-    inputs = example_inputs()
-    input_path = write_inputs_bin(inputs)
-    print(f"[artifact] input_bin={{input_path}}")
-    output_path = run_prepared_inputs(input_path=input_path)
-    print(f"[artifact] output_bin={{output_path}}")
-    outputs = read_outputs_bin(output_path)
-    _print_outputs(outputs)
-
-
-if __name__ == "__main__":
-    main()
+pack_inputs_bin = write_inputs_bin
+unpack_inputs_bin = read_inputs_bin
+unpack_outputs_bin = read_outputs_bin
 """
-    script_path = chipyard_named_write(script_source, "run.py")
-    output_code_log.info("Chipyard run script written to: %s", script_path)
+    script_path = chipyard_named_write(script_source, "util.py")
+    output_code_log.info("Chipyard utility script written to: %s", script_path)
     output_code_log.info("Chipyard model spec written to: %s", model_spec_path)
     return ChipyardRunArtifacts(
         script_path=script_path,
