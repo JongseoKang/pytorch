@@ -40,7 +40,10 @@ from torch._inductor.compile_worker.subproc_pool import AnyPool, SubprocPool
 from torch._inductor.compile_worker.tracked_process_pool import (
     TrackedProcessPoolExecutor,
 )
-from torch._inductor.compile_worker.utils import _async_compile_initializer
+from torch._inductor.compile_worker.utils import (
+    _async_compile_initializer,
+    in_toplevel_process,
+)
 from torch._inductor.runtime.compile_tasks import (
     _set_triton_ptxas_path,
     _worker_compile_triton,
@@ -312,6 +315,21 @@ class AsyncCompile:
         - The AutotuneCache, if enabled, is constructed on each worker per triton config
           and pickled by to us via `CachingAutotuner.save_cache_hook`.
         """
+        chipyard_extern_call_snapshot: Optional[str] = None
+        if torch._inductor.config.cpu_backend == "triton_chipyard":
+            if in_toplevel_process():
+                from torch._inductor.codegen.chipyard.extern_calls import (
+                    freeze_triton_chipyard_extern_call_registry,
+                )
+
+                chipyard_extern_call_snapshot = (
+                    freeze_triton_chipyard_extern_call_registry()
+                )
+            else:
+                chipyard_extern_call_snapshot = os.environ.get(
+                    "TRITON_CHIPYARD_EXTERN_CALL_REGISTRY", ""
+                )
+
         load_kernel = functools.partial(
             _load_triton_kernel_from_source, kernel_name, source_code
         )
@@ -355,6 +373,10 @@ class AsyncCompile:
             # process pool is running, so pass them to the subprocess to reset.
             env_vars = ["TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR"]
             extra_env = {v: os.environ[v] for v in env_vars if v in os.environ}
+            if chipyard_extern_call_snapshot is not None:
+                extra_env["TRITON_CHIPYARD_EXTERN_CALL_REGISTRY"] = (
+                    chipyard_extern_call_snapshot
+                )
             extra_config = {
                 "use_static_cuda_launcher": torch._inductor.config.use_static_cuda_launcher,
                 "cpu_backend": torch._inductor.config.cpu_backend,
