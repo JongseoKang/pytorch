@@ -709,7 +709,6 @@ class CPUConfigHeuristic(BaseConfigHeuristic):
     _CHIPYARD_GEMMINI_MIN_UTIL_NUMERATOR = 7
     _CHIPYARD_GEMMINI_MIN_UTIL_DENOMINATOR = 10
     _CHIPYARD_GEMMINI_RELAXED_TOPK = 80
-    _CHIPYARD_GEMMINI_FOCUS_DEFAULT_ONLY_BLOCKS = True
 
     @staticmethod
     def _use_triton_chipyard_candidates() -> bool:
@@ -804,30 +803,6 @@ class CPUConfigHeuristic(BaseConfigHeuristic):
         return candidates
 
     @classmethod
-    def _chipyard_gemmini_has_strict_explicit_tile(
-        cls, conf: BaseConfig, dim: int, bank_rows: int, acc_rows: int
-    ) -> bool:
-        max_spad_rows = cls._CHIPYARD_GEMMINI_BANK_NUM * bank_rows // 2
-        max_acc_rows = acc_rows // 2
-        for _, _, _, spad_rows, acc_rows_used in (
-            cls._chipyard_gemmini_capacity_valid_tiles(
-                conf, dim, bank_rows, acc_rows
-            )
-        ):
-            if (
-                spad_rows * cls._CHIPYARD_GEMMINI_MIN_UTIL_DENOMINATOR
-                < max_spad_rows * cls._CHIPYARD_GEMMINI_MIN_UTIL_NUMERATOR
-            ):
-                continue
-            if (
-                acc_rows_used * cls._CHIPYARD_GEMMINI_MIN_UTIL_DENOMINATOR
-                < max_acc_rows * cls._CHIPYARD_GEMMINI_MIN_UTIL_NUMERATOR
-            ):
-                continue
-            return True
-        return False
-
-    @classmethod
     def _chipyard_gemmini_autotune_variants(
         cls, conf: BaseConfig, dim: int, bank_rows: int, acc_rows: int
     ) -> list[BaseConfig]:
@@ -839,10 +814,21 @@ class CPUConfigHeuristic(BaseConfigHeuristic):
         candidates = cls._chipyard_gemmini_capacity_valid_tiles(
             conf, dim, bank_rows, acc_rows
         )
-        candidates.sort(
+        max_spad_rows = cls._CHIPYARD_GEMMINI_BANK_NUM * bank_rows // 2
+        max_acc_rows = acc_rows // 2
+        strict_candidates = [
+            tile
+            for tile in candidates
+            if tile[3] * cls._CHIPYARD_GEMMINI_MIN_UTIL_DENOMINATOR
+            >= max_spad_rows * cls._CHIPYARD_GEMMINI_MIN_UTIL_NUMERATOR
+            and tile[4] * cls._CHIPYARD_GEMMINI_MIN_UTIL_DENOMINATOR
+            >= max_acc_rows * cls._CHIPYARD_GEMMINI_MIN_UTIL_NUMERATOR
+        ]
+        ranked_candidates = strict_candidates or candidates
+        ranked_candidates.sort(
             key=lambda tile: (
                 tile[3],
-                tile[0] * tile[1],
+                tile[4],
                 tile[2],
                 -abs(tile[0] - tile[1]),
                 tile[0],
@@ -850,9 +836,12 @@ class CPUConfigHeuristic(BaseConfigHeuristic):
             ),
             reverse=True,
         )
-        for tile_i, tile_j, tile_k, _, _ in candidates[
-            : cls._CHIPYARD_GEMMINI_RELAXED_TOPK
-        ]:
+        selected_candidates = (
+            ranked_candidates
+            if strict_candidates
+            else ranked_candidates[: cls._CHIPYARD_GEMMINI_RELAXED_TOPK]
+        )
+        for tile_i, tile_j, tile_k, _, _ in selected_candidates:
             variants.append(
                 dataclasses.replace(
                     conf,
@@ -954,16 +943,6 @@ class CPUConfigHeuristic(BaseConfigHeuristic):
 
             if gemmini_env_config is not None:
                 dim, bank_rows, acc_rows = gemmini_env_config
-                if self._CHIPYARD_GEMMINI_FOCUS_DEFAULT_ONLY_BLOCKS:
-                    # Temporary experiment mode: skip block shapes that already had
-                    # explicit candidates under the strict global 70% SPM/ACC filter.
-                    scaled_configs = [
-                        conf
-                        for conf in scaled_configs
-                        if not self._chipyard_gemmini_has_strict_explicit_tile(
-                            conf, dim, bank_rows, acc_rows
-                        )
-                    ]
                 scaled_configs = [
                     variant
                     for conf in scaled_configs
