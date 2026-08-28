@@ -862,6 +862,11 @@ class CPUConfigHeuristic(BaseConfigHeuristic):
         ]
 
     @staticmethod
+    def _chipyard_simple_stage2_mm_configs() -> list[BaseConfig]:
+        #jseo: Keep the quick AE path to the Figure 11 (64,64,512) blocking.
+        return [GemmConfig(64, 64, 512, 1, 1)]
+
+    @staticmethod
     def _dedupe_flex_configs(configs: list[FlexConfig]) -> list[FlexConfig]:
         deduped: list[FlexConfig] = []
         seen: set[tuple[int, int, int, int]] = set()
@@ -924,7 +929,11 @@ class CPUConfigHeuristic(BaseConfigHeuristic):
                 else None
             )
             if gemmini_env_config is not None:
-                adjusted_configs.extend(self._chipyard_gemmini_large_mm_configs())
+                #jseo: One shared switch selects only the quick Figure 11 blocking.
+                if self._env_flag_enabled("PYTORCH_CHIPYARD_SIMPLE_STAGE2"):
+                    adjusted_configs = self._chipyard_simple_stage2_mm_configs()
+                else:
+                    adjusted_configs.extend(self._chipyard_gemmini_large_mm_configs())
 
             scaled_configs = self._scale_mm_configs(
                 m,
